@@ -38,6 +38,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import org.json.JSONArray
 import org.json.JSONObject
+import org.json.JSONTokener
 import org.readium.r2.navigator.DecorableNavigator
 import org.readium.r2.navigator.Decoration
 import org.readium.r2.navigator.html.HtmlDecorationTemplates
@@ -515,6 +516,74 @@ class ReadiumWebViewNavigator : DecorableNavigator {
                 "window.__readiumGoBackInHistory && window.__readiumGoBackInHistory();",
                 null
             )
+        }
+    }
+
+    /**
+     * Resolves exact 1-based page numbers for every [ReadiumTocEntry] in the live paginated
+     * WebView layout so the Table of Contents sheet displays accurate page columns matching
+     * the reader's current typography and pagination settings.
+     */
+    fun resolveTocPageNumbers(
+        entries: List<ReadiumTocEntry>,
+        onResolved: (Map<String, Int>) -> Unit
+    ) {
+        val targetWebView = webView
+        if (targetWebView == null || !isPageLoaded || entries.isEmpty()) {
+            onResolved(emptyMap())
+            return
+        }
+        val payload = JSONArray()
+        for (entry in entries) {
+            val rawHref = entry.locator?.href?.toString() ?: entry.link.href.toString()
+            val normHref = EpubTocOffsetResolver.normalizeHrefPath(rawHref)
+                .takeUnless { it.equals("chapter.xhtml", ignoreCase = true) }
+                .orEmpty()
+            val frag = entry.locator?.locations?.fragments?.firstOrNull()?.takeIf { it.isNotBlank() }
+                ?: rawHref.substringAfter('#', "").takeIf { it.isNotBlank() }
+                    ?.let { EpubTocOffsetResolver.percentDecode(it) }
+                ?: ""
+            val charOffset = (entry.locator?.locations?.otherLocations?.get("charOffset") as? Number)?.toInt() ?: -1
+            payload.put(
+                JSONObject().apply {
+                    put("id", entry.id)
+                    put("href", normHref)
+                    put("frag", frag)
+                    put("charOffset", charOffset)
+                }
+            )
+        }
+        val safePayload = payload.toString()
+            .replace("\u2028", "\\u2028")
+            .replace("\u2029", "\\u2029")
+        val js = "(function(){ return window.__readiumResolveTocPages ? window.__readiumResolveTocPages($safePayload) : {}; })();"
+        mainHandler.post {
+            if (webView !== targetWebView || !isPageLoaded) {
+                onResolved(emptyMap())
+                return@post
+            }
+            targetWebView.evaluateJavascript(js) { raw ->
+                val result = LinkedHashMap<String, Int>(entries.size)
+                runCatching {
+                    val trimmed = raw?.trim().orEmpty()
+                    if (trimmed.isNotEmpty() && trimmed != "null") {
+                        val obj = if (trimmed.startsWith("\"")) {
+                            JSONObject(JSONTokener(trimmed).nextValue().toString())
+                        } else {
+                            JSONObject(trimmed)
+                        }
+                        val keys = obj.keys()
+                        while (keys.hasNext()) {
+                            val k = keys.next()
+                            val page = obj.optInt(k, -1)
+                            if (page > 0) {
+                                result[k] = page
+                            }
+                        }
+                    }
+                }
+                onResolved(result)
+            }
         }
     }
 
@@ -1806,6 +1875,51 @@ $publisherCssTag
             window.scrollTo({ top: Math.max(0, prev.scrollY || 0), behavior: 'instant' });
             notifyLocator(false);
         }
+    };
+
+    window.__readiumResolveTocPages = function(items) {
+        if (!Array.isArray(items) || items.length === 0) return {};
+        state.totalPages = computeTotalPages();
+        var total = Math.max(1, state.totalPages || 1);
+        var stride = getPageStride();
+        var winH = Math.max(1, window.innerHeight || 1);
+        var scrollY = window.scrollY || 0;
+        var out = {};
+        for (var i = 0; i < items.length; i++) {
+            var item = items[i];
+            if (!item || !item.id) continue;
+            var rect = null;
+            if (state.isRichMode && item.href) {
+                var sec = findSectionByHref(item.href);
+                if (sec) {
+                    var targetEl = (item.frag && item.frag.length > 0)
+                        ? (findElementByFragmentInSection(sec, item.frag) || sec)
+                        : sec;
+                    rect = measureFirstVisibleRectOfElement(sec, targetEl);
+                }
+            }
+            if (!rect && typeof item.charOffset === 'number' && item.charOffset >= 0) {
+                var r = measureJumpRectInContent(item.charOffset);
+                if (r && r.h > 0) rect = r;
+            }
+            var pageIdx = -1;
+            if (rect) {
+                if (state.isPaged) {
+                    pageIdx = state.isRtl
+                        ? Math.max(0, Math.floor((stride - 1 - rect.x) / stride))
+                        : Math.max(0, Math.floor(rect.x / stride));
+                } else {
+                    var targetTop = Math.max(0, scrollY + rect.clientTop - 72);
+                    pageIdx = Math.floor(targetTop / winH);
+                }
+            } else if (typeof item.charOffset === 'number' && item.charOffset >= 0) {
+                pageIdx = findParagraphPage(item.charOffset);
+            }
+            if (pageIdx >= 0) {
+                out[item.id] = Math.max(1, Math.min(pageIdx + 1, total));
+            }
+        }
+        return out;
     };
 
     window.__readiumJumpToCharOffset = function(targetOffset) {

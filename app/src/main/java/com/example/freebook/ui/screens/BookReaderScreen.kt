@@ -65,7 +65,6 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
-import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.LinearProgressIndicator
@@ -156,7 +155,10 @@ import com.example.freebook.ui.reader.ReadiumActionModeSession
 import com.example.freebook.ui.reader.ReadiumSelectionWebView
 import com.example.freebook.ui.reader.ReadiumTocEntry
 import com.example.freebook.ui.reader.ReadiumWebViewNavigator
+import com.example.freebook.ui.reader.TableOfContentsBottomSheet
+import com.example.freebook.ui.reader.TocSheetItem
 import com.example.freebook.ui.reader.rememberReaderAudioState
+import com.example.freebook.ui.reader.sanitizeTocDisplayTitle
 import com.example.freebook.ui.theme.LocalBookFreePalette
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -2021,14 +2023,83 @@ fun BookReaderScreen(
         // MODAL BOTTOM SHEET: "Table of Contents" (PDF outline or Readium EPUB TOC)
         // =========================================================================
         if (showTocBottomSheet) {
-            val tocSheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
             val isFixedLayout = book.layoutType == PublicationLayoutType.FIXED
+            val safeTotalPages = derivedTotalPositions.coerceAtLeast(1)
+
+            var resolvedEpubTocPages by remember(
+                book.id,
+                derivedTotalPositions,
+                preferences.navigationMode
+            ) {
+                mutableStateOf<Map<String, Int>>(emptyMap())
+            }
+
+            LaunchedEffect(
+                isFixedLayout,
+                isWebViewDocumentReady,
+                reflowableTocEntries,
+                derivedTotalPositions,
+                preferences.fontSizeMultiplier,
+                preferences.lineHeightMultiplier,
+                preferences.pageMarginDp,
+                preferences.textAlignment,
+                preferences.publisherStyles,
+                preferences.navigationMode
+            ) {
+                if (!isFixedLayout && isWebViewDocumentReady && reflowableTocEntries.isNotEmpty()) {
+                    readiumNavigator.resolveTocPageNumbers(reflowableTocEntries) { resolved ->
+                        resolvedEpubTocPages = resolved
+                    }
+                }
+            }
+
+            val pdfEntriesById = remember(pdfTocEntries) {
+                pdfTocEntries.associateBy { it.id }
+            }
+            val reflowableEntriesById = remember(reflowableTocEntries) {
+                reflowableTocEntries.associateBy { it.id }
+            }
+
+            val tocSheetItems = remember(
+                isFixedLayout,
+                pdfTocEntries,
+                reflowableTocEntries,
+                resolvedEpubTocPages,
+                safeTotalPages
+            ) {
+                if (isFixedLayout) {
+                    pdfTocEntries.map { entry ->
+                        TocSheetItem(
+                            id = entry.id,
+                            title = sanitizeTocDisplayTitle(entry.title),
+                            depth = entry.depth,
+                            pageNumber = entry.pageIndex + 1
+                        )
+                    }
+                } else {
+                    reflowableTocEntries.map { entry ->
+                        val exactPage = resolvedEpubTocPages[entry.id]
+                        val estimatedPage = entry.locator?.locations?.totalProgression?.let { prog ->
+                            ((prog * (safeTotalPages - 1)).roundToInt() + 1).coerceIn(1, safeTotalPages)
+                        }
+                        TocSheetItem(
+                            id = entry.id,
+                            title = sanitizeTocDisplayTitle(entry.title),
+                            depth = entry.depth,
+                            pageNumber = exactPage ?: estimatedPage
+                        )
+                    }
+                }
+            }
+
             val activeTocEntryId = remember(
                 isFixedLayout,
                 pdfTocEntries,
                 reflowableTocEntries,
+                resolvedEpubTocPages,
                 currentCharOffset,
-                currentPdfPageIndex
+                currentPdfPageIndex,
+                derivedCurrentPosition
             ) {
                 if (isFixedLayout) {
                     if (pdfTocEntries.isEmpty()) {
@@ -2042,225 +2113,52 @@ fun BookReaderScreen(
                     if (reflowableTocEntries.isEmpty()) {
                         null
                     } else {
-                        reflowableTocEntries.lastOrNull { entry ->
+                        val byOffset = reflowableTocEntries.lastOrNull { entry ->
                             val offset = (entry.locator?.locations?.otherLocations?.get("charOffset") as? Number)?.toInt()
                             offset != null && offset <= currentCharOffset + 12
-                        }?.id ?: reflowableTocEntries.first().id
+                        }
+                        val byPage = if (byOffset == null && resolvedEpubTocPages.isNotEmpty()) {
+                            reflowableTocEntries.lastOrNull { entry ->
+                                val page = resolvedEpubTocPages[entry.id]
+                                page != null && page <= derivedCurrentPosition
+                            }
+                        } else {
+                            null
+                        }
+                        (byOffset ?: byPage)?.id ?: reflowableTocEntries.first().id
                     }
                 }
             }
 
-            ModalBottomSheet(
-                onDismissRequest = { showTocBottomSheet = false },
-                sheetState = tocSheetState,
-                containerColor = palette.menuSurface,
-                contentColor = palette.textPrimary
-            ) {
-                Column(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = 20.dp, vertical = 8.dp)
-                        .padding(bottom = 28.dp),
-                    verticalArrangement = Arrangement.spacedBy(14.dp)
-                ) {
-                    Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                        Text(
-                            text = "Contents",
-                            fontSize = 18.sp,
-                            fontWeight = FontWeight.Bold,
-                            color = palette.textPrimary
-                        )
-                        Text(
-                            text = "${book.title} · ${displayProgressInt}% read",
-                            fontSize = 12.sp,
-                            color = palette.textMuted,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis
-                        )
-                    }
+            val isTocLoading = if (isFixedLayout) !isPdfDocumentReady else reflowableTocState.isLoading
 
-                    val hasTocEntries = if (isFixedLayout) pdfTocEntries.isNotEmpty() else reflowableTocEntries.isNotEmpty()
-                    val isTocLoading = if (isFixedLayout) !isPdfDocumentReady else reflowableTocState.isLoading
-                    if (isTocLoading && !hasTocEntries) {
-                        Column(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(vertical = 32.dp),
-                            horizontalAlignment = Alignment.CenterHorizontally,
-                            verticalArrangement = Arrangement.spacedBy(12.dp)
-                        ) {
-                            CircularProgressIndicator(
-                                modifier = Modifier.size(24.dp),
-                                strokeWidth = 2.5.dp,
-                                color = palette.textPrimary,
-                                trackColor = palette.borderSubtle
-                            )
-                            Text(
-                                text = "Loading table of contents...",
-                                fontSize = 13.5.sp,
-                                color = palette.textMuted,
-                                textAlign = TextAlign.Center
-                            )
-                        }
-                    } else if (!hasTocEntries) {
-                        Box(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(vertical = 28.dp),
-                            contentAlignment = Alignment.Center
-                        ) {
-                            Text(
-                                text = "No table of contents available for this book.",
-                                fontSize = 13.5.sp,
-                                color = palette.textMuted,
-                                textAlign = TextAlign.Center
-                            )
-                        }
-                    } else if (isFixedLayout) {
-                        val safeTotalPages = derivedTotalPositions.coerceAtLeast(1)
-                        LazyColumn(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .heightIn(max = 420.dp),
-                            verticalArrangement = Arrangement.spacedBy(6.dp)
-                        ) {
-                            items(
-                                items = pdfTocEntries,
-                                key = { it.id },
-                                contentType = { "pdf_toc_entry" }
-                            ) { entry ->
-                                val isCurrentChapter = entry.id == activeTocEntryId
-                                val indentDp = (entry.depth.coerceIn(0, 4) * 14).dp
-                                val entryPercent = (((entry.pageIndex + 1).toFloat() / safeTotalPages.toFloat()) * 100f)
-                                    .roundToInt()
-                                    .coerceIn(0, 100)
-
-                                Row(
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .padding(start = indentDp)
-                                        .clip(RoundedCornerShape(12.dp))
-                                        .background(
-                                            if (isCurrentChapter) {
-                                                if (palette.isDark) Color.White.copy(alpha = 0.08f)
-                                                else Color.Black.copy(alpha = 0.05f)
-                                            } else {
-                                                Color.Transparent
-                                            }
-                                        )
-                                        .border(
-                                            width = 1.dp,
-                                            color = if (isCurrentChapter) palette.borderSubtle else Color.Transparent,
-                                            shape = RoundedCornerShape(12.dp)
-                                        )
-                                        .clickable {
-                                            audioState.onUserManuallyNavigatedBook(fromExplicitJump = true)
-                                            pdfJumpToPage?.invoke(entry.pageIndex + 1)
-                                            showTocBottomSheet = false
-                                        }
-                                        .padding(horizontal = 14.dp, vertical = 12.dp),
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.SpaceBetween
-                                ) {
-                                    Text(
-                                        text = entry.title,
-                                        fontSize = if (entry.depth == 0) 14.sp else 13.sp,
-                                        fontWeight = if (isCurrentChapter) FontWeight.SemiBold else FontWeight.Normal,
-                                        color = if (isCurrentChapter) palette.textPrimary else palette.textSecondary,
-                                        maxLines = 2,
-                                        overflow = TextOverflow.Ellipsis,
-                                        modifier = Modifier.weight(1f)
-                                    )
-
-                                    Spacer(modifier = Modifier.width(10.dp))
-                                    Text(
-                                        text = "p.${entry.pageIndex + 1} · ${entryPercent}%",
-                                        fontSize = 11.5.sp,
-                                        fontWeight = FontWeight.Medium,
-                                        color = palette.textMuted
-                                    )
-                                }
-                            }
-                        }
+            TableOfContentsBottomSheet(
+                items = tocSheetItems,
+                activeEntryId = activeTocEntryId,
+                isLoading = isTocLoading,
+                enableAnimations = preferences.enablePageAnimations,
+                onSelectItem = { selected ->
+                    if (isFixedLayout) {
+                        val pdfEntry = pdfEntriesById[selected.id] ?: return@TableOfContentsBottomSheet
+                        audioState.onUserManuallyNavigatedBook(fromExplicitJump = true)
+                        pdfJumpToPage?.invoke(pdfEntry.pageIndex + 1)
                     } else {
-                        LazyColumn(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .heightIn(max = 420.dp),
-                            verticalArrangement = Arrangement.spacedBy(6.dp)
-                        ) {
-                            items(
-                                items = reflowableTocEntries,
-                                key = { it.id },
-                                contentType = { "toc_chapter_entry" }
-                            ) { entry ->
-                                val isCurrentChapter = entry.id == activeTocEntryId
-                                val indentDp = (entry.depth.coerceIn(0, 4) * 14).dp
-
-                                Row(
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .padding(start = indentDp)
-                                        .clip(RoundedCornerShape(12.dp))
-                                        .background(
-                                            if (isCurrentChapter) {
-                                                if (palette.isDark) Color.White.copy(alpha = 0.08f)
-                                                else Color.Black.copy(alpha = 0.05f)
-                                            } else {
-                                                Color.Transparent
-                                            }
-                                        )
-                                        .border(
-                                            width = 1.dp,
-                                            color = if (isCurrentChapter) palette.borderSubtle else Color.Transparent,
-                                            shape = RoundedCornerShape(12.dp)
-                                        )
-                                        .clickable {
-                                            audioState.onUserManuallyNavigatedBook(fromExplicitJump = true)
-                                            val targetLoc = entry.locator
-                                            if (targetLoc != null) {
-                                                val offset = (targetLoc.locations.otherLocations["charOffset"] as? Number)?.toInt()
-                                                if (offset != null) {
-                                                    currentCharOffset = offset
-                                                }
-                                                readiumNavigator.go(targetLoc, animated = false)
-                                            } else {
-                                                readiumNavigator.go(entry.link, animated = false)
-                                            }
-                                            showTocBottomSheet = false
-                                        }
-                                        .padding(horizontal = 14.dp, vertical = 12.dp),
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.SpaceBetween
-                                ) {
-                                    Text(
-                                        text = entry.title,
-                                        fontSize = if (entry.depth == 0) 14.sp else 13.sp,
-                                        fontWeight = if (isCurrentChapter) FontWeight.SemiBold else FontWeight.Normal,
-                                        color = if (isCurrentChapter) palette.textPrimary else palette.textSecondary,
-                                        maxLines = 2,
-                                        overflow = TextOverflow.Ellipsis,
-                                        modifier = Modifier.weight(1f)
-                                    )
-
-                                    val entryPercent = entry.locator?.locations?.totalProgression?.let {
-                                        (it * 100.0).roundToInt().coerceIn(0, 100)
-                                    }
-                                    if (entryPercent != null) {
-                                        Spacer(modifier = Modifier.width(10.dp))
-                                        Text(
-                                            text = "${entryPercent}%",
-                                            fontSize = 11.5.sp,
-                                            fontWeight = FontWeight.Medium,
-                                            color = palette.textMuted
-                                        )
-                                    }
-                                }
+                        val epubEntry = reflowableEntriesById[selected.id] ?: return@TableOfContentsBottomSheet
+                        audioState.onUserManuallyNavigatedBook(fromExplicitJump = true)
+                        val targetLoc = epubEntry.locator
+                        if (targetLoc != null) {
+                            val offset = (targetLoc.locations.otherLocations["charOffset"] as? Number)?.toInt()
+                            if (offset != null) {
+                                currentCharOffset = offset
                             }
+                            readiumNavigator.go(targetLoc, animated = false)
+                        } else {
+                            readiumNavigator.go(epubEntry.link, animated = false)
                         }
                     }
-                }
-            }
+                },
+                onDismiss = { showTocBottomSheet = false }
+            )
         }
 
         // =========================================================================
