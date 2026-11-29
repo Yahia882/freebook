@@ -110,18 +110,18 @@ private val BookFreePalette.appleBooksTocColors: AppleBooksTocColors
         AppleBooksTocColors(
             sheetBg = Color(0xFF1C1C1E),
             dragHandle = Color(0xFF3A3A3C).copy(alpha = 0.85f),
-            headerTitle = Color(0xFFF2F2F7),
-            partHeadingText = Color(0xFFF2F2F7),
-            chapterText = Color(0xFFD1D1D6),
-            sectionText = Color(0xFF98989F),
-            deepSectionText = Color(0xFF7C7C84),
+            headerTitle = Color(0xFFD4D4DA),
+            partHeadingText = Color(0xFFC2C2C8),
+            chapterText = Color(0xFFAEAEB4),
+            sectionText = Color(0xFF8E8E94),
+            deepSectionText = Color(0xFF74747A),
             activePillBg = Color(0xFF3A3A3C),
-            activePillBorder = Color(0xFFFFFFFF).copy(alpha = 0.09f),
-            activeTitleText = Color(0xFFF2F2F7),
-            activePageText = Color(0xFFC7C7CC),
-            pressedRowBg = Color(0xFFFFFFFF).copy(alpha = 0.07f),
-            pageText = Color(0xFF8E8E93),
-            secondaryText = Color(0xFF98989F),
+            activePillBorder = Color(0xFFFFFFFF).copy(alpha = 0.08f),
+            activeTitleText = Color(0xFFDCDCE2),
+            activePageText = Color(0xFFB4B4BA),
+            pressedRowBg = Color(0xFFFFFFFF).copy(alpha = 0.06f),
+            pageText = Color(0xFF828288),
+            secondaryText = Color(0xFF8E8E94),
             scrim = Color.Black.copy(alpha = 0.55f)
         )
     } else {
@@ -280,12 +280,12 @@ private fun TableOfContentsSheetContent(
  * Apple Books Table of Contents list without divider lines or leading bullet dots.
  *
  * Hierarchy & indentation adapt automatically to the book's outline depth:
- * - **Flat (maxDepth == 0)**: All chapters render at `0dp` indent in Apple Books Semibold (`15.5sp`).
- * - **2-Level (maxDepth == 1)**: Main chapters (`depth 0`) render in Semibold (`15.5sp`, `0dp` indent);
- *   nested sections/headers (`depth 1`) render in Regular (`14.5sp`, `20dp` indent, softer contrast).
- * - **3+ Levels (maxDepth >= 2)**: Major Parts (`depth 0`) render in Bold (`16.5sp`, `0dp` indent) with
- *   extra top section spacing; Chapters (`depth 1`) render in Medium/Semibold (`15sp`, `16dp` indent);
- *   Sections (`depth 2`) render in Regular (`14.5sp`, `32dp` indent); deeper sub-headers indent `+14dp` per tier.
+ * - **Flat (maxDepth == 0)**: All chapters render at `0dp` indent in Apple Books Semibold (`13.5sp`).
+ * - **2-Level (maxDepth == 1)**: Main chapters (`depth 0`) render in Semibold (`13.5sp`, `0dp` indent);
+ *   nested sections/headers (`depth 1`) render in Regular (`12.5sp`, `20dp` indent, softer contrast).
+ * - **3+ Levels (maxDepth >= 2)**: Major Parts (`depth 0`) render in Bold (`14.5sp`, `0dp` indent) with
+ *   extra top section spacing; Chapters (`depth 1`) render in Medium/Semibold (`13sp`, `16dp` indent);
+ *   Sections (`depth 2`) render in Regular (`12.5sp`, `32dp` indent); deeper sub-headers (`12sp`) indent `+14dp` per tier.
  */
 @Composable
 private fun AppleBooksChaptersList(
@@ -442,26 +442,27 @@ private fun AppleBooksTocRow(
     val startPadding = 14.dp + indentDp
     val endPadding = 14.dp
     val verticalPadding = when {
-        isActive -> 14.dp
-        isMajorPart -> 11.dp
-        isMainChapter -> if (maxDepth == 0) 13.dp else 10.dp
-        else -> 8.dp
+        isActive -> 12.dp
+        isMajorPart -> 10.dp
+        isMainChapter -> if (maxDepth == 0) 11.dp else 9.dp
+        else -> 7.dp
     }
 
-    // Apple Books weight hierarchy:
+    // Apple Books weight hierarchy (proportionally scaled compact typography):
     // Parts -> Bold, Main Chapters -> SemiBold (or Medium for leaf chapters under Parts),
     // Sub-sections & headers -> Regular. Original book casing is always preserved.
     val titleFontSize = when {
-        isMajorPart -> 16.5.sp
-        isMainChapter -> if (maxDepth >= 2) 15.sp else 15.5.sp
-        depth == 2 || maxDepth == 1 -> 14.5.sp
-        else -> 13.5.sp
+        isMajorPart -> 14.5.sp
+        isMainChapter -> if (maxDepth >= 2) 13.sp else 13.5.sp
+        depth == 2 || maxDepth == 1 -> 12.5.sp
+        else -> 12.sp
     }
 
     val titleLineHeight = when {
-        isMajorPart -> 22.sp
-        isMainChapter -> 21.sp
-        else -> 19.5.sp
+        isMajorPart -> 19.5.sp
+        isMainChapter -> 18.5.sp
+        depth == 2 || maxDepth == 1 -> 17.5.sp
+        else -> 17.sp
     }
 
     val titleFontWeight = when {
@@ -483,8 +484,8 @@ private fun AppleBooksTocRow(
     }
 
     val pageFontSize = when {
-        isMajorPart || isMainChapter -> 14.5.sp
-        else -> 13.5.sp
+        isMajorPart || isMainChapter -> 12.5.sp
+        else -> 12.sp
     }
 
     val pageColor = if (isActive) colors.activePageText else colors.pageText
