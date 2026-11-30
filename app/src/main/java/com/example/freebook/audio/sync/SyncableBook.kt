@@ -32,7 +32,18 @@ data class SyncTarget(
     val startCharOffset: Int,
     val endCharOffset: Int,
     val highlight: ActiveWordHighlight? = null,
-    val shouldScrollOrTurnPage: Boolean = true
+    val shouldScrollOrTurnPage: Boolean = true,
+    val isSmoothFollow: Boolean = false,
+    val isExplicitJump: Boolean = false,
+    val intraPageFraction: Float = 0f,
+    val sequenceId: Long = 0L
+)
+
+data class ResolvedWeightPosition(
+    val pageIndex: Int,
+    val charOffset: Int,
+    val segmentIndex: Int,
+    val intraSegmentFraction: Float
 )
 
 /**
@@ -82,13 +93,19 @@ class ChapterWeightDistribution(
     }
 
     /**
-     * Resolves a target cumulative weight `[0..totalWeight]` into a `(pageIndex, charOffset)` pair.
+     * Resolves a target cumulative weight `[0..totalWeight]` into a [ResolvedWeightPosition]
+     * carrying `(pageIndex, charOffset, segmentIndex, intraSegmentFraction)`.
      * Uses upper-bound comparison (`<=`) so the start weight of segment `i` (`cumulativeWeights[i - 1]`)
      * resolves directly to segment `i` rather than off-by-one back to segment `i - 1`.
      */
-    fun resolveWeightToPosition(targetWeight: Int): Pair<Int, Int> {
+    fun resolveWeightPosition(targetWeight: Int): ResolvedWeightPosition {
         if (segmentPositions.isEmpty()) {
-            return startPageIndex to startCharOffset
+            return ResolvedWeightPosition(
+                pageIndex = startPageIndex,
+                charOffset = startCharOffset,
+                segmentIndex = 0,
+                intraSegmentFraction = 0f
+            )
         }
         val clamped = targetWeight.coerceIn(0, totalWeight)
         var lo = 0
@@ -101,12 +118,17 @@ class ChapterWeightDistribution(
                 hi = mid
             }
         }
-        if (isPdf) {
-            return segmentPositions[lo] to 0
-        }
         val prevW = if (lo == 0) 0 else cumulativeWeights[lo - 1]
         val segW = (cumulativeWeights[lo] - prevW).coerceAtLeast(1)
         val frac = ((clamped - prevW).toDouble() / segW.toDouble()).coerceIn(0.0, 1.0)
+        if (isPdf) {
+            return ResolvedWeightPosition(
+                pageIndex = segmentPositions[lo],
+                charOffset = 0,
+                segmentIndex = lo,
+                intraSegmentFraction = frac.toFloat()
+            )
+        }
         val segStart = segmentPositions[lo]
         val segEnd = if (lo + 1 < segmentPositions.size) {
             segmentPositions[lo + 1]
@@ -115,7 +137,20 @@ class ChapterWeightDistribution(
         }
         val maxChar = (endCharOffset - 1).coerceAtLeast(startCharOffset)
         val resolvedChar = (segStart + (frac * (segEnd - segStart)).toInt()).coerceIn(startCharOffset, maxChar)
-        return 0 to resolvedChar
+        return ResolvedWeightPosition(
+            pageIndex = 0,
+            charOffset = resolvedChar,
+            segmentIndex = lo,
+            intraSegmentFraction = frac.toFloat()
+        )
+    }
+
+    /**
+     * Resolves a target cumulative weight `[0..totalWeight]` into a `(pageIndex, charOffset)` pair.
+     */
+    fun resolveWeightToPosition(targetWeight: Int): Pair<Int, Int> {
+        val resolved = resolveWeightPosition(targetWeight)
+        return resolved.pageIndex to resolved.charOffset
     }
 }
 

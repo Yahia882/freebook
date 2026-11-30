@@ -503,6 +503,12 @@ fun BookReaderScreen(
     val latestOnAddAnnotation by rememberUpdatedState(onAddAnnotation)
     val latestCanonicalText by rememberUpdatedState(canonicalBookText)
 
+    val viewportCenterRatio = if (isActiveReaderHudVisible && (isBottomBarExpanded || isAudioDockExpanded)) {
+        0.43f
+    } else {
+        0.50f
+    }
+
     val audioState = rememberReaderAudioState(
         book = book,
         canonicalBookText = canonicalBookText,
@@ -513,7 +519,8 @@ fun BookReaderScreen(
         pdfJumpToPageProvider = { pdfJumpToPage },
         readiumNavigator = readiumNavigator,
         isDarkReaderSurface = isDarkReaderSurface,
-        isWebViewDocumentReady = isWebViewDocumentReady
+        isWebViewDocumentReady = isWebViewDocumentReady,
+        viewportCenterRatio = viewportCenterRatio
     )
 
     // Register Readium DecorableNavigator.Listener so pressing a highlighted text on the page
@@ -894,6 +901,9 @@ fun BookReaderScreen(
                     }
                 },
                 activeWordHighlight = audioState.activeWordHighlight,
+                audioSyncTarget = audioState.pdfSyncTarget,
+                enablePageAnimations = preferences.enablePageAnimations,
+                viewportCenterFraction = viewportCenterRatio,
                 isAudioWordTapEnabled = audioState.isAudioWordTapEnabled,
                 onWordDoubleTap = { pageIndex, charOffset ->
                     audioState.handleWordDoubleTap(

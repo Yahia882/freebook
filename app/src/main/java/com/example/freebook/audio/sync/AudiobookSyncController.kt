@@ -110,11 +110,14 @@ class AudiobookSyncController(
     private var lastDispatchedMappingId: String? = null
     private var lastAutoPageIndex: Int = -1
     private var lastAutoCharOffset: Int = -1
+    private var lastAutoSegmentIndex: Int = -1
+    private var lastAutoIntraPageFraction: Float = -1f
     private var lastProgrammaticSeekMs: Long = 0L
     private var lastCalibratedMappingId: String? = null
     private var lastCalibratedAudioMs: Long = 0L
     private var lastCalibratedWallMs: Long = 0L
     private var highlightSeq: Long = 0L
+    private var syncTargetSeq: Long = 0L
     private var lastReaderPageIndex: Int = -1
     private var lastReaderStartChar: Int = -1
     private var lastReaderEndChar: Int = -1
@@ -219,6 +222,8 @@ class AudiobookSyncController(
         lastDispatchedMappingId = null
         lastAutoPageIndex = -1
         lastAutoCharOffset = -1
+        lastAutoSegmentIndex = -1
+        lastAutoIntraPageFraction = -1f
         lastCalibratedMappingId = null
         lastCalibratedAudioMs = 0L
         lastCalibratedWallMs = 0L
@@ -508,7 +513,7 @@ class AudiobookSyncController(
             audioPageIndex >= 0 && readerPageIndex >= 0 && audioPageIndex == readerPageIndex
         } else {
             audioCharOffset >= 0 && readerStartChar >= 0 &&
-                audioCharOffset in (readerStartChar - 12)..(maxOf(readerEndChar, readerStartChar + 1) + 12)
+                audioCharOffset in readerStartChar..maxOf(readerEndChar, readerStartChar)
         }
     }
 
@@ -521,6 +526,8 @@ class AudiobookSyncController(
         _uiState.update { it.copy(isUserDetachedFromSync = false, followSyncEnabled = true) }
         lastAutoPageIndex = -1
         lastAutoCharOffset = -1
+        lastAutoSegmentIndex = -1
+        lastAutoIntraPageFraction = -1f
         resolveAndDispatchSyncNow(forcePageJump = true)
     }
 
@@ -597,6 +604,8 @@ class AudiobookSyncController(
         detachTracker.reset()
         lastAutoPageIndex = anchorPageIndex
         lastAutoCharOffset = anchorCharOffset
+        lastAutoSegmentIndex = -1
+        lastAutoIntraPageFraction = -1f
         lastDispatchedWordIdx = -1
         lastProgrammaticSeekMs = System.currentTimeMillis()
         lastCalibratedMappingId = mapping.id
@@ -963,7 +972,7 @@ class AudiobookSyncController(
                         val caughtUpToViewport = detachTracker.onAudioAdvanced(isVisible)
                         val isStillDetached = detachTracker.isDetached
                         val shouldFollowNow = forcePageJump ||
-                            (_uiState.value.followSyncEnabled && !isStillDetached)
+                            (_uiState.value.followSyncEnabled && !isStillDetached && !caughtUpToViewport)
                         val hl = ActiveWordHighlight(
                             source = ActiveHighlightSource.AUDIOBOOK,
                             pageIndex = pageIdx,
@@ -973,6 +982,9 @@ class AudiobookSyncController(
                             progressFraction = wordProgress,
                             isPaused = !p.isPlaying,
                             shouldAutoFollow = shouldFollowNow,
+                            isWordAccurate = true,
+                            focusRangeStartChar = startChar,
+                            focusRangeEndChar = endChar,
                             sequenceId = ++highlightSeq
                         )
                         _uiState.update {
@@ -994,7 +1006,10 @@ class AudiobookSyncController(
                                 startCharOffset = startChar,
                                 endCharOffset = endChar,
                                 highlight = hl,
-                                shouldScrollOrTurnPage = shouldFollowNow
+                                shouldScrollOrTurnPage = shouldFollowNow,
+                                isSmoothFollow = !forcePageJump,
+                                isExplicitJump = forcePageJump,
+                                sequenceId = ++syncTargetSeq
                             )
                         )
                     }
@@ -1013,11 +1028,17 @@ class AudiobookSyncController(
                 anchors = mapping.anchors,
                 dist = dist
             )
-            val (targetPage, targetChar) = dist.resolveWeightToPosition(targetWeight)
+            val resolved = dist.resolveWeightPosition(targetWeight)
+            val targetPage = resolved.pageIndex
+            val targetChar = resolved.charOffset
+            val targetSegIdx = resolved.segmentIndex
+            val intraFrac = resolved.intraSegmentFraction
 
             val prevLivePage = _uiState.value.liveAudioPageIndex
             val prevLiveChar = _uiState.value.liveAudioCharOffset
+            val prevIntraFrac = _uiState.value.liveAudioIntraPageFraction
             val livePositionChanged = targetPage != prevLivePage || targetChar != prevLiveChar
+            val intraFracChanged = kotlin.math.abs(intraFrac - prevIntraFrac) >= 0.04f
             // Edge-triggered auto-reattach: only fires once the user's viewport was observed away
             // from audio and live audio subsequently crossed into their settled viewport.
             val caughtUpToViewport = if (livePositionChanged) {
@@ -1035,33 +1056,38 @@ class AudiobookSyncController(
             }
             val isStillDetached = detachTracker.isDetached
 
-            if (livePositionChanged || caughtUpToViewport) {
+            if (livePositionChanged || intraFracChanged || caughtUpToViewport) {
                 _uiState.update {
                     it.copy(
                         liveAudioPageIndex = targetPage,
                         liveAudioCharOffset = targetChar,
+                        liveAudioIntraPageFraction = intraFrac,
                         isUserDetachedFromSync = if (caughtUpToViewport) false else isStillDetached
                     )
                 }
             }
 
-            if (isStillDetached && !forcePageJump) {
+            val shouldFollowNow = forcePageJump || (!isStillDetached && !caughtUpToViewport)
+            if (!shouldFollowNow) {
                 return@launch
             }
 
             val jumpInFlight = (System.currentTimeMillis() - lastProgrammaticSeekMs) < 400L
             val changed = if (book.isPdf) {
-                targetPage != lastAutoPageIndex
-            } else if (lastReaderStartChar >= 0 && lastReaderEndChar > lastReaderStartChar) {
-                val visibleNow = targetChar in (lastReaderStartChar - 12)..(lastReaderEndChar + 12)
-                !visibleNow && !jumpInFlight
+                targetPage != lastAutoPageIndex ||
+                    kotlin.math.abs(intraFrac - lastAutoIntraPageFraction) >= 0.08f
             } else {
-                kotlin.math.abs(targetChar - lastAutoCharOffset) > 120
+                targetSegIdx != lastAutoSegmentIndex ||
+                    kotlin.math.abs(targetChar - lastAutoCharOffset) > 120 ||
+                    (lastReaderStartChar >= 0 && lastReaderEndChar > lastReaderStartChar &&
+                        targetChar !in lastReaderStartChar..lastReaderEndChar && !jumpInFlight)
             }
 
             if (changed || forcePageJump) {
                 lastAutoPageIndex = targetPage
                 lastAutoCharOffset = targetChar
+                lastAutoSegmentIndex = targetSegIdx
+                lastAutoIntraPageFraction = intraFrac
                 lastProgrammaticSeekMs = System.currentTimeMillis()
                 book.seekToPosition(
                     SyncTarget(
@@ -1069,7 +1095,11 @@ class AudiobookSyncController(
                         startCharOffset = targetChar,
                         endCharOffset = targetChar,
                         highlight = null,
-                        shouldScrollOrTurnPage = true
+                        shouldScrollOrTurnPage = true,
+                        isSmoothFollow = !forcePageJump,
+                        isExplicitJump = forcePageJump,
+                        intraPageFraction = intraFrac,
+                        sequenceId = ++syncTargetSeq
                     )
                 )
             }

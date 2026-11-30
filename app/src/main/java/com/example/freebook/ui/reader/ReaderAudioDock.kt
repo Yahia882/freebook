@@ -84,6 +84,7 @@ import com.example.freebook.audio.sync.EpubSyncableBook
 import com.example.freebook.audio.sync.PdfSyncableBook
 import com.example.freebook.audio.sync.SyncAnchorResult
 import com.example.freebook.audio.sync.SyncChapter
+import com.example.freebook.audio.sync.SyncTarget
 import com.example.freebook.audio.sync.SyncableBook
 import com.example.freebook.audio.tts.AndroidSystemTtsEngine
 import com.example.freebook.audio.tts.ReaderTtsController
@@ -125,6 +126,7 @@ class ReaderAudioStateHolder(
     val ttsState: TtsUiState,
     val audiobookState: AudiobookUiState,
     val activeWordHighlight: ActiveWordHighlight?,
+    val pdfSyncTarget: SyncTarget? = null,
     val syncChapters: List<SyncChapter>,
     val showTtsModelSheet: Boolean,
     val setShowTtsModelSheet: (Boolean) -> Unit,
@@ -228,7 +230,8 @@ fun rememberReaderAudioState(
     pdfJumpToPageProvider: () -> ((Int) -> Unit)?,
     readiumNavigator: ReadiumWebViewNavigator,
     isDarkReaderSurface: Boolean,
-    isWebViewDocumentReady: Boolean
+    isWebViewDocumentReady: Boolean,
+    viewportCenterRatio: Float = 0.50f
 ): ReaderAudioStateHolder {
     val context = LocalContext.current
     val appContainer = remember(context) {
@@ -277,8 +280,8 @@ fun rememberReaderAudioState(
             ?: audiobookState.activeHighlight?.takeIf { it.isActive }
     }
 
-    val latestPdfPageIndexProviderState by rememberUpdatedState(latestPdfPageIndexProvider)
-    val latestPdfJumpToPageProviderState by rememberUpdatedState(pdfJumpToPageProvider)
+    var latestPdfSyncTarget by remember(book.id) { mutableStateOf<SyncTarget?>(null) }
+    val latestViewportCenterRatio by rememberUpdatedState(viewportCenterRatio)
 
     val syncableBook: SyncableBook = remember(
         book.id,
@@ -295,8 +298,8 @@ fun rememberReaderAudioState(
                 tocEntries = pdfTocEntries,
                 pdfTextIndexer = appContainer.pdfTextIndexer,
                 onSeekAndHighlight = { target ->
-                    if (target.shouldScrollOrTurnPage && target.pageIndex != latestPdfPageIndexProviderState()) {
-                        latestPdfJumpToPageProviderState()?.invoke(target.pageIndex + 1)
+                    if (target.shouldScrollOrTurnPage) {
+                        latestPdfSyncTarget = target
                     }
                 }
             )
@@ -307,7 +310,11 @@ fun rememberReaderAudioState(
                 tocEntries = reflowableTocEntries,
                 onSeekAndHighlight = { target ->
                     if (target.shouldScrollOrTurnPage && target.highlight == null) {
-                        readiumNavigator.jumpToCharOffset(target.startCharOffset)
+                        readiumNavigator.followParagraphPosition(
+                            charOffset = target.startCharOffset,
+                            isExplicitJump = target.isExplicitJump,
+                            viewportCenterRatio = latestViewportCenterRatio
+                        )
                     }
                 }
             )
@@ -334,12 +341,14 @@ fun rememberReaderAudioState(
         book.layoutType,
         activeWordHighlight,
         isDarkReaderSurface,
-        isWebViewDocumentReady
+        isWebViewDocumentReady,
+        viewportCenterRatio
     ) {
         if (book.layoutType == PublicationLayoutType.REFLOWABLE && isWebViewDocumentReady) {
             readiumNavigator.updateLiveWordHighlight(
                 highlight = activeWordHighlight,
-                isDarkSurface = isDarkReaderSurface
+                isDarkSurface = isDarkReaderSurface,
+                viewportCenterRatio = viewportCenterRatio
             )
         }
     }
@@ -353,6 +362,7 @@ fun rememberReaderAudioState(
         ttsState = ttsState,
         audiobookState = audiobookState,
         activeWordHighlight = activeWordHighlight,
+        pdfSyncTarget = latestPdfSyncTarget,
         syncChapters = syncChapters,
         showTtsModelSheet = showTtsModelSheet,
         setShowTtsModelSheet = { showTtsModelSheet = it },
@@ -1235,8 +1245,8 @@ internal fun resolveReturnToAudioEdge(
         audioPageIndex < readerPageIndex
     } else {
         if (audioCharOffset < 0 || readerStartChar < 0) return fallbackEdge
-        val safeEnd = maxOf(readerEndChar, readerStartChar + 1)
-        if (audioCharOffset in (readerStartChar - 12)..(safeEnd + 12)) return null
+        val safeEnd = maxOf(readerEndChar, readerStartChar)
+        if (audioCharOffset in readerStartChar..safeEnd) return null
         audioCharOffset < readerStartChar
     }
 

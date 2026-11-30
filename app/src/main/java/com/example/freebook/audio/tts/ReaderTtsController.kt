@@ -90,9 +90,11 @@ class ReaderTtsController(
     private var activeChunkSpokenOffset: Int = 0
     private var activeUtteranceId: String? = null
     private var receivedNativeRangeForUtterance: Boolean = false
+    private var voiceSupportsNativeWordRange: Boolean = false
     private var lastWordTimestampMs: Long = 0L
     private var smoothedWordDurationMs: Long = 220L
     private var highlightSequence: Long = 0L
+    private var syncTargetSequence: Long = 0L
     private val detachTracker = ManualDetachTracker()
     private var lastAutoFollowedPageIndex: Int = -1
     private var lastReaderPageIndex: Int = -1
@@ -156,6 +158,7 @@ class ReaderTtsController(
             }
 
             activeEngine = targetEngine
+            voiceSupportsNativeWordRange = false
             _uiState.update {
                 it.copy(
                     selectedModelId = targetEngine.descriptor.id,
@@ -352,7 +355,7 @@ class ReaderTtsController(
             ttsPage >= 0 && readerPageIndex >= 0 && ttsPage == readerPageIndex
         } else {
             ttsChar >= 0 && readerStartChar >= 0 &&
-                ttsChar in (readerStartChar - 12)..(maxOf(readerEndChar, readerStartChar + 1) + 12)
+                ttsChar in readerStartChar..maxOf(readerEndChar, readerStartChar)
         }
     }
 
@@ -385,7 +388,10 @@ class ReaderTtsController(
                     startCharOffset = refreshed.startCharOffset,
                     endCharOffset = refreshed.endCharOffset,
                     highlight = refreshed,
-                    shouldScrollOrTurnPage = true
+                    shouldScrollOrTurnPage = true,
+                    isSmoothFollow = false,
+                    isExplicitJump = true,
+                    sequenceId = ++syncTargetSequence
                 )
             )
         } else {
@@ -397,7 +403,10 @@ class ReaderTtsController(
                         startCharOffset = pausedCharOffset,
                         endCharOffset = pausedCharOffset,
                         highlight = null,
-                        shouldScrollOrTurnPage = true
+                        shouldScrollOrTurnPage = true,
+                        isSmoothFollow = false,
+                        isExplicitJump = true,
+                        sequenceId = ++syncTargetSequence
                     )
                 )
             }
@@ -508,6 +517,7 @@ class ReaderTtsController(
         activeChunkSpokenOffset = 0
         lastAutoFollowedPageIndex = -1
         hasPausedAnchor = false
+        voiceSupportsNativeWordRange = false
         detachTracker.reset()
 
         _uiState.update {
@@ -532,6 +542,7 @@ class ReaderTtsController(
         scope.launch {
             val ok = engine.selectVoice(voiceId)
             if (ok) {
+                voiceSupportsNativeWordRange = false
                 val chosen = _uiState.value.availableVoices.firstOrNull { it.id == voiceId }
                 _uiState.update { it.copy(selectedVoice = chosen) }
                 if (wasPlaying) {
@@ -622,7 +633,9 @@ class ReaderTtsController(
                 endInSpoken = findFirstWordEndFrom(chunk.spokenText, 0),
                 isPaused = !wasPlaying,
                 estimatedDurationMs = 200L,
-                forceScroll = true
+                forceScroll = true,
+                isWordAccurate = voiceSupportsNativeWordRange,
+                isExplicitJump = true
             )
             if (wasPlaying) {
                 speakCurrentChunk()
@@ -666,10 +679,22 @@ class ReaderTtsController(
                             endInSpoken = findFirstWordEndFrom(firstChunk.spokenText, 0),
                             isPaused = true,
                             estimatedDurationMs = 180L,
-                            forceScroll = true
+                            forceScroll = true,
+                            isWordAccurate = voiceSupportsNativeWordRange,
+                            isExplicitJump = true
                         )
                     } else {
-                        book.seekToPosition(SyncTarget(targetPage, 0, 0, highlight = null, shouldScrollOrTurnPage = true))
+                        book.seekToPosition(
+                            SyncTarget(
+                                pageIndex = targetPage,
+                                startCharOffset = 0,
+                                endCharOffset = 0,
+                                highlight = null,
+                                shouldScrollOrTurnPage = true,
+                                isExplicitJump = true,
+                                sequenceId = ++syncTargetSequence
+                            )
+                        )
                     }
                 }
             } else {
@@ -688,7 +713,9 @@ class ReaderTtsController(
                         endInSpoken = findFirstWordEndFrom(chunk.spokenText, 0),
                         isPaused = false,
                         estimatedDurationMs = 180L,
-                        forceScroll = true
+                        forceScroll = true,
+                        isWordAccurate = voiceSupportsNativeWordRange,
+                        isExplicitJump = true
                     )
                     speakCurrentChunk()
                 } else {
@@ -701,7 +728,9 @@ class ReaderTtsController(
                         endInSpoken = findFirstWordEndFrom(chunk.spokenText, 0),
                         isPaused = true,
                         estimatedDurationMs = 180L,
-                        forceScroll = true
+                        forceScroll = true,
+                        isWordAccurate = voiceSupportsNativeWordRange,
+                        isExplicitJump = true
                     )
                 }
             }
@@ -815,7 +844,8 @@ class ReaderTtsController(
                             startInSpoken = startInSpoken,
                             endInSpoken = endInSpoken,
                             isPaused = false,
-                            estimatedDurationMs = smoothedWordDurationMs
+                            estimatedDurationMs = smoothedWordDurationMs,
+                            isWordAccurate = voiceSupportsNativeWordRange
                         )
                         scheduleFallbackCadenceIfNeeded(event.utteranceId, chunk, startInSpoken)
                     }
@@ -823,6 +853,7 @@ class ReaderTtsController(
                     is TtsEngineEvent.WordRangeStarted -> {
                         if (event.utteranceId != activeUtteranceId) return@collect
                         receivedNativeRangeForUtterance = true
+                        voiceSupportsNativeWordRange = true
                         fallbackCadenceJob?.cancel()
                         val now = System.currentTimeMillis()
                         val delta = (now - lastWordTimestampMs).coerceIn(70L, 650L)
@@ -835,7 +866,8 @@ class ReaderTtsController(
                             startInSpoken = activeChunkSpokenOffset + event.startChar,
                             endInSpoken = activeChunkSpokenOffset + event.endChar,
                             isPaused = false,
-                            estimatedDurationMs = smoothedWordDurationMs
+                            estimatedDurationMs = smoothedWordDurationMs,
+                            isWordAccurate = true
                         )
                     }
 
@@ -933,7 +965,18 @@ class ReaderTtsController(
             if (receivedNativeRangeForUtterance || activeUtteranceId != utteranceId || !_uiState.value.isPlaying) {
                 return@launch
             }
+            voiceSupportsNativeWordRange = false
             val words = extractWordSpans(chunk.spokenText, startOffsetInChunk)
+            if (words.isEmpty()) return@launch
+            val first = words.first()
+            emitHighlightForSpan(
+                chunk = chunk,
+                startInSpoken = first.first,
+                endInSpoken = first.second,
+                isPaused = false,
+                estimatedDurationMs = smoothedWordDurationMs,
+                isWordAccurate = false
+            )
             if (words.size <= 1) return@launch
             val rate = _uiState.value.speechRate.coerceIn(0.5f, 2.5f)
             val msPerChar = (62f / rate)
@@ -943,7 +986,14 @@ class ReaderTtsController(
                 }
                 val (s, e) = words[idx]
                 val estDur = (((e - s).coerceAtLeast(2) * msPerChar) + 55f).roundToLong().coerceIn(90L, 650L)
-                emitHighlightForSpan(chunk, s, e, isPaused = false, estimatedDurationMs = estDur)
+                emitHighlightForSpan(
+                    chunk = chunk,
+                    startInSpoken = s,
+                    endInSpoken = e,
+                    isPaused = false,
+                    estimatedDurationMs = estDur,
+                    isWordAccurate = false
+                )
                 delay(estDur)
             }
         }
@@ -955,7 +1005,9 @@ class ReaderTtsController(
         endInSpoken: Int,
         isPaused: Boolean,
         estimatedDurationMs: Long,
-        forceScroll: Boolean = false
+        forceScroll: Boolean = false,
+        isWordAccurate: Boolean = true,
+        isExplicitJump: Boolean = forceScroll
     ) {
         val book = activeBook ?: return
         val mapped = chunk.mapRangeToOriginal(startInSpoken, endInSpoken) ?: return
@@ -973,7 +1025,9 @@ class ReaderTtsController(
         )
         val caughtUpToViewport = detachTracker.onAudioAdvanced(isVisible)
         val isStillDetached = detachTracker.isDetached
-        val shouldFollow = forceScroll || (!isStillDetached && !isPaused)
+        // On a catch-up transition, hide the Return pill without triggering a page jump on that frame
+        // so rounding near a page break can never bounce back to the previous page.
+        val shouldFollow = forceScroll || (!isStillDetached && !isPaused && !caughtUpToViewport)
 
         val hl = ActiveWordHighlight(
             source = ActiveHighlightSource.TTS,
@@ -985,6 +1039,9 @@ class ReaderTtsController(
             progressFraction = 0f,
             isPaused = isPaused,
             shouldAutoFollow = shouldFollow,
+            isWordAccurate = isWordAccurate,
+            focusRangeStartChar = chunk.docStartChar,
+            focusRangeEndChar = chunk.docEndChar,
             sequenceId = ++highlightSequence
         )
 
@@ -1010,7 +1067,10 @@ class ReaderTtsController(
                 startCharOffset = hl.startCharOffset,
                 endCharOffset = hl.endCharOffset,
                 highlight = hl,
-                shouldScrollOrTurnPage = shouldFollow
+                shouldScrollOrTurnPage = shouldFollow,
+                isSmoothFollow = !forceScroll && !isExplicitJump,
+                isExplicitJump = isExplicitJump,
+                sequenceId = ++syncTargetSequence
             )
         )
     }

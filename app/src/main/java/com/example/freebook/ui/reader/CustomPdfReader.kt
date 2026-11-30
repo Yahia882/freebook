@@ -15,6 +15,7 @@ import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.animateScrollBy
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.calculateCentroidSize
@@ -50,6 +51,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -88,6 +90,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Popup
 import androidx.compose.ui.window.PopupProperties
+import com.example.freebook.audio.sync.SyncTarget
 import com.example.freebook.model.ActiveWordHighlight
 import com.example.freebook.model.AnnotationType
 import com.example.freebook.model.Book
@@ -103,6 +106,8 @@ import io.legere.pdfiumandroid.api.Bookmark
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -453,6 +458,44 @@ private fun mergeRangeToLineRects(
     return merged
 }
 
+private fun resolvePdfTargetNormY(layout: PdfPageTextLayout?, target: SyncTarget): Float {
+    val hl = target.highlight
+    if (hl != null && hl.isActive) {
+        if (layout != null && layout.charRects.isNotEmpty()) {
+            if (hl.isWordAccurate) {
+                val endIncl = (hl.endCharOffset - 1).coerceAtLeast(hl.startCharOffset)
+                val rect = mergeRangeToLineRects(layout.charRects, hl.startCharOffset, endIncl).firstOrNull()
+                if (rect != null && !rect.isEmpty) {
+                    return ((rect.top + rect.bottom) * 0.5f).coerceIn(0.02f, 0.98f)
+                }
+            } else {
+                val endIncl = (hl.focusRangeEndChar - 1).coerceAtLeast(hl.focusRangeStartChar)
+                val rects = mergeRangeToLineRects(layout.charRects, hl.focusRangeStartChar, endIncl)
+                if (rects.isNotEmpty()) {
+                    return ((rects.first().top + rects.last().bottom) * 0.5f).coerceIn(0.02f, 0.98f)
+                }
+            }
+        }
+        return 0.25f
+    }
+
+    val frac = target.intraPageFraction.coerceIn(0f, 1f)
+    if (layout != null && layout.charRects.isNotEmpty()) {
+        var minTop = 1f
+        var maxBottom = 0f
+        for (r in layout.charRects) {
+            if (!r.isEmpty) {
+                if (r.top < minTop) minTop = r.top
+                if (r.bottom > maxBottom) maxBottom = r.bottom
+            }
+        }
+        if (maxBottom > minTop) {
+            return (minTop + frac * (maxBottom - minTop)).coerceIn(0.04f, 0.96f)
+        }
+    }
+    return (0.12f + frac * 0.76f).coerceIn(0.04f, 0.96f)
+}
+
 private fun extractSelectionSnippet(
     fullText: String,
     startIndex: Int,
@@ -547,6 +590,9 @@ fun CustomPdfReader(
     onTableOfContentsLoaded: (List<PdfTocEntry>) -> Unit = {},
     onAutoDetectRtl: (Boolean) -> Unit = {},
     activeWordHighlight: ActiveWordHighlight? = null,
+    audioSyncTarget: SyncTarget? = null,
+    enablePageAnimations: Boolean = true,
+    viewportCenterFraction: Float = 0.50f,
     isAudioWordTapEnabled: Boolean = false,
     onWordDoubleTap: (pageIndex: Int, charOffset: Int) -> Unit = { _, _ -> },
     onUserManualPageChange: () -> Unit = {},
@@ -569,6 +615,9 @@ fun CustomPdfReader(
     val latestOnBindNavigator by rememberUpdatedState(onBindNavigator)
     val latestOnTableOfContentsLoaded by rememberUpdatedState(onTableOfContentsLoaded)
     val latestOnAutoDetectRtl by rememberUpdatedState(onAutoDetectRtl)
+    val latestAudioSyncTarget by rememberUpdatedState(audioSyncTarget)
+    val latestEnablePageAnimations by rememberUpdatedState(enablePageAnimations)
+    val latestViewportCenterFraction by rememberUpdatedState(viewportCenterFraction)
     val latestIsAudioWordTapEnabled by rememberUpdatedState(isAudioWordTapEnabled)
     val latestOnWordDoubleTap by rememberUpdatedState(onWordDoubleTap)
     val latestOnUserManualPageChange by rememberUpdatedState(onUserManualPageChange)
@@ -603,6 +652,10 @@ fun CustomPdfReader(
     var activePageIndex by remember(book.id) {
         mutableIntStateOf(book.currentPageIndex.coerceAtLeast(0))
     }
+    var textLayoutRevision by remember(book.id) { mutableIntStateOf(0) }
+    var isProgrammaticScroll by remember(book.id) { mutableStateOf(false) }
+    var isUserDragging by remember(book.id) { mutableStateOf(false) }
+    var lastUserDragMs by remember(book.id) { mutableLongStateOf(0L) }
 
     // Active text selection state shared across pages
     var activeSelection by remember(book.id) { mutableStateOf<PdfActiveSelection?>(null) }
@@ -853,17 +906,29 @@ fun CustomPdfReader(
 
                 LaunchedEffect(loadedDoc, listState) {
                     var userInitiatedScroll = false
+                    var settleJob: Job? = null
+                    var autoScrollJob: Job? = null
+                    var lastAutoPage = -1
+                    var lastAutoNormY = -1f
 
                     latestOnBindNavigator?.invoke { targetPageOneBased ->
                         val targetIdx = (targetPageOneBased - 1).coerceIn(0, totalPages - 1)
+                        autoScrollJob?.cancel()
+                        settleJob?.cancel()
                         coroutineScope.launch {
                             userInitiatedScroll = false
+                            isUserDragging = false
+                            isProgrammaticScroll = true
                             zoomScale = 1f
                             panOffset = Offset.Zero
                             activeSelection = null
                             isDraggingSelection = false
-                            listState.scrollToItem(targetIdx)
-                            emitProgress(targetIdx, isScrollSettled = true)
+                            try {
+                                listState.scrollToItem(targetIdx)
+                                emitProgress(targetIdx, isScrollSettled = true)
+                            } finally {
+                                isProgrammaticScroll = false
+                            }
                         }
                     }
 
@@ -872,14 +937,16 @@ fun CustomPdfReader(
                         listState.interactionSource.interactions.collect { interaction ->
                             when (interaction) {
                                 is DragInteraction.Start -> {
+                                    settleJob?.cancel()
+                                    autoScrollJob?.cancel()
                                     userInitiatedScroll = true
+                                    isUserDragging = true
+                                    lastUserDragMs = System.currentTimeMillis()
                                     latestOnUserManualPageChange()
                                 }
                                 is DragInteraction.Stop, is DragInteraction.Cancel -> {
-                                    if (userInitiatedScroll && !listState.isScrollInProgress) {
-                                        userInitiatedScroll = false
-                                        emitProgress(listState.firstVisibleItemIndex, isScrollSettled = true)
-                                    }
+                                    isUserDragging = false
+                                    lastUserDragMs = System.currentTimeMillis()
                                 }
                             }
                         }
@@ -889,17 +956,120 @@ fun CustomPdfReader(
                         snapshotFlow { listState.isScrollInProgress }
                             .distinctUntilChanged()
                             .collect { isScrolling ->
-                                if (!isScrolling && userInitiatedScroll) {
-                                    userInitiatedScroll = false
-                                    emitProgress(listState.firstVisibleItemIndex, isScrollSettled = true)
+                                if (isScrolling) {
+                                    settleJob?.cancel()
+                                } else if (userInitiatedScroll && !isUserDragging) {
+                                    settleJob?.cancel()
+                                    settleJob = launch {
+                                        delay(120L)
+                                        if (!listState.isScrollInProgress && !isUserDragging && userInitiatedScroll) {
+                                            userInitiatedScroll = false
+                                            emitProgress(listState.firstVisibleItemIndex, isScrollSettled = true)
+                                        }
+                                    }
                                 }
                             }
                     }
 
-                    snapshotFlow { listState.firstVisibleItemIndex }
+                    launch {
+                        snapshotFlow { listState.firstVisibleItemIndex }
+                            .distinctUntilChanged()
+                            .collect { visibleIdx ->
+                                if (visibleIdx != activePageIndex && !isProgrammaticScroll) {
+                                    latestOnUserManualPageChange()
+                                }
+                                emitProgress(visibleIdx, isScrollSettled = !userInitiatedScroll && !isUserDragging)
+                            }
+                    }
+
+                    snapshotFlow { latestAudioSyncTarget to textLayoutRevision }
                         .distinctUntilChanged()
-                        .collect { visibleIdx ->
-                            emitProgress(visibleIdx, isScrollSettled = !userInitiatedScroll)
+                        .collect { (target, _) ->
+                            if (target == null || !target.shouldScrollOrTurnPage) return@collect
+                            if (!target.isExplicitJump && (
+                                    isUserDragging ||
+                                        userInitiatedScroll ||
+                                        zoomScale > 1.02f ||
+                                        (System.currentTimeMillis() - lastUserDragMs) < 650L
+                                    )
+                            ) {
+                                return@collect
+                            }
+
+                            val targetIdx = target.pageIndex.coerceIn(0, totalPages - 1)
+                            val layout = textLayoutCache.get(targetIdx)
+                            val normY = resolvePdfTargetNormY(layout, target)
+                            val layoutInfo = listState.layoutInfo
+                            val viewportH = (layoutInfo.viewportEndOffset - layoutInfo.viewportStartOffset)
+                                .coerceAtLeast(1)
+                            val targetCenterPx = viewportH * latestViewportCenterFraction.coerceIn(0.25f, 0.75f)
+                            val visibleItem = layoutInfo.visibleItemsInfo.firstOrNull { it.index == targetIdx }
+
+                            if (visibleItem != null) {
+                                val focusScreenY = visibleItem.offset + normY * visibleItem.size
+                                val deltaPx = focusScreenY - targetCenterPx
+                                val isWordMode = target.highlight?.isWordAccurate == true
+                                val deadbandPx = when {
+                                    target.isExplicitJump -> 12f
+                                    isWordMode -> with(density) { 24.dp.toPx() }
+                                    else -> viewportH * 0.10f
+                                }
+                                if (!target.isExplicitJump && abs(deltaPx) <= deadbandPx) return@collect
+                                if (autoScrollJob?.isActive == true &&
+                                    !target.isExplicitJump &&
+                                    targetIdx == lastAutoPage &&
+                                    abs(normY - lastAutoNormY) < 0.015f
+                                ) {
+                                    return@collect
+                                }
+                                lastAutoPage = targetIdx
+                                lastAutoNormY = normY
+                                autoScrollJob?.cancel()
+                                autoScrollJob = launch {
+                                    isProgrammaticScroll = true
+                                    try {
+                                        val durationMs = if (target.isExplicitJump) 340 else 280
+                                        listState.animateScrollBy(
+                                            value = deltaPx,
+                                            animationSpec = tween(durationMillis = durationMs, easing = FastOutSlowInEasing)
+                                        )
+                                    } finally {
+                                        isProgrammaticScroll = false
+                                    }
+                                }
+                            } else {
+                                val ratio = (pageAspectRatios[targetIdx] ?: loadedDoc.defaultAspectRatio).coerceAtLeast(0.1f)
+                                val estPageH = (targetWidthPx / ratio).roundToInt().coerceAtLeast(1)
+                                val rawOffset = (normY * estPageH - targetCenterPx).roundToInt()
+                                lastAutoPage = targetIdx
+                                lastAutoNormY = normY
+                                autoScrollJob?.cancel()
+                                autoScrollJob = launch {
+                                    isProgrammaticScroll = true
+                                    userInitiatedScroll = false
+                                    zoomScale = 1f
+                                    panOffset = Offset.Zero
+                                    activeSelection = null
+                                    isDraggingSelection = false
+                                    try {
+                                        val currentFirst = listState.firstVisibleItemIndex
+                                        if (latestEnablePageAnimations && abs(targetIdx - currentFirst) <= 2) {
+                                            listState.animateScrollToItem(targetIdx, rawOffset.coerceAtLeast(0))
+                                        } else {
+                                            listState.scrollToItem(targetIdx, rawOffset.coerceAtLeast(0))
+                                        }
+                                        if (rawOffset < 0) {
+                                            listState.animateScrollBy(
+                                                value = rawOffset.toFloat(),
+                                                animationSpec = tween(durationMillis = 240, easing = FastOutSlowInEasing)
+                                            )
+                                        }
+                                        emitProgress(listState.firstVisibleItemIndex, isScrollSettled = true)
+                                    } finally {
+                                        isProgrammaticScroll = false
+                                    }
+                                }
+                            }
                         }
                 }
 
@@ -922,6 +1092,7 @@ fun CustomPdfReader(
                             onAspectRatioResolved = { ratio -> pageAspectRatios[pageIdx] = ratio },
                             bitmapCache = bitmapCache,
                             textLayoutCache = textLayoutCache,
+                            onTextLayoutCached = { textLayoutRevision++ },
                             pdfDispatcher = pdfDispatcher,
                             readerTheme = readerTheme,
                             themeBgColor = themeBgColor,
@@ -987,17 +1158,27 @@ fun CustomPdfReader(
 
                 LaunchedEffect(loadedDoc, pagerState) {
                     var userInitiatedScroll = false
+                    var settleJob: Job? = null
+                    var autoTurnJob: Job? = null
 
                     latestOnBindNavigator?.invoke { targetPageOneBased ->
                         val targetIdx = (targetPageOneBased - 1).coerceIn(0, totalPages - 1)
+                        autoTurnJob?.cancel()
+                        settleJob?.cancel()
                         coroutineScope.launch {
                             userInitiatedScroll = false
+                            isUserDragging = false
+                            isProgrammaticScroll = true
                             zoomScale = 1f
                             panOffset = Offset.Zero
                             activeSelection = null
                             isDraggingSelection = false
-                            pagerState.scrollToPage(targetIdx)
-                            emitProgress(targetIdx, isScrollSettled = true)
+                            try {
+                                pagerState.scrollToPage(targetIdx)
+                                emitProgress(targetIdx, isScrollSettled = true)
+                            } finally {
+                                isProgrammaticScroll = false
+                            }
                         }
                     }
 
@@ -1006,36 +1187,93 @@ fun CustomPdfReader(
                         pagerState.interactionSource.interactions.collect { interaction ->
                             when (interaction) {
                                 is DragInteraction.Start -> {
+                                    settleJob?.cancel()
+                                    autoTurnJob?.cancel()
                                     userInitiatedScroll = true
+                                    isUserDragging = true
+                                    lastUserDragMs = System.currentTimeMillis()
                                     latestOnUserManualPageChange()
                                 }
                                 is DragInteraction.Stop, is DragInteraction.Cancel -> {
-                                    if (userInitiatedScroll && !pagerState.isScrollInProgress) {
-                                        userInitiatedScroll = false
-                                        emitProgress(pagerState.currentPage, isScrollSettled = true)
-                                    }
+                                    isUserDragging = false
+                                    lastUserDragMs = System.currentTimeMillis()
                                 }
                             }
                         }
                     }
 
                     launch {
-                        snapshotFlow { pagerState.isScrollInProgress }
+                        snapshotFlow {
+                            pagerState.isScrollInProgress to (abs(pagerState.currentPageOffsetFraction) < 0.01f)
+                        }
                             .distinctUntilChanged()
-                            .collect { isScrolling ->
-                                if (!isScrolling && userInitiatedScroll) {
-                                    userInitiatedScroll = false
-                                    emitProgress(pagerState.currentPage, isScrollSettled = true)
+                            .collect { (isScrolling, isAtRest) ->
+                                if (isScrolling || !isAtRest) {
+                                    settleJob?.cancel()
+                                } else if (userInitiatedScroll && !isUserDragging) {
+                                    settleJob?.cancel()
+                                    settleJob = launch {
+                                        delay(120L)
+                                        if (!pagerState.isScrollInProgress &&
+                                            !isUserDragging &&
+                                            abs(pagerState.currentPageOffsetFraction) < 0.01f &&
+                                            userInitiatedScroll
+                                        ) {
+                                            userInitiatedScroll = false
+                                            emitProgress(pagerState.currentPage, isScrollSettled = true)
+                                        }
+                                    }
                                 }
                             }
                     }
 
-                    snapshotFlow { pagerState.currentPage }
+                    launch {
+                        snapshotFlow { pagerState.currentPage }
+                            .distinctUntilChanged()
+                            .collect { currentPage ->
+                                if (currentPage != activePageIndex && !isProgrammaticScroll) {
+                                    latestOnUserManualPageChange()
+                                }
+                                zoomScale = 1f
+                                panOffset = Offset.Zero
+                                emitProgress(currentPage, isScrollSettled = !userInitiatedScroll && !isUserDragging)
+                            }
+                    }
+
+                    snapshotFlow { latestAudioSyncTarget }
                         .distinctUntilChanged()
-                        .collect { currentPage ->
-                            zoomScale = 1f
-                            panOffset = Offset.Zero
-                            emitProgress(currentPage, isScrollSettled = !userInitiatedScroll)
+                        .collect { target ->
+                            if (target == null || !target.shouldScrollOrTurnPage) return@collect
+                            if (!target.isExplicitJump && (
+                                    isUserDragging ||
+                                        userInitiatedScroll ||
+                                        (System.currentTimeMillis() - lastUserDragMs) < 650L
+                                    )
+                            ) {
+                                return@collect
+                            }
+                            val targetIdx = target.pageIndex.coerceIn(0, totalPages - 1)
+                            if (targetIdx == pagerState.currentPage) return@collect
+
+                            autoTurnJob?.cancel()
+                            autoTurnJob = launch {
+                                isProgrammaticScroll = true
+                                userInitiatedScroll = false
+                                zoomScale = 1f
+                                panOffset = Offset.Zero
+                                activeSelection = null
+                                isDraggingSelection = false
+                                try {
+                                    if (latestEnablePageAnimations && abs(targetIdx - pagerState.currentPage) == 1) {
+                                        pagerState.animateScrollToPage(targetIdx)
+                                    } else {
+                                        pagerState.scrollToPage(targetIdx)
+                                    }
+                                    emitProgress(targetIdx, isScrollSettled = true)
+                                } finally {
+                                    isProgrammaticScroll = false
+                                }
+                            }
                         }
                 }
 
@@ -1058,6 +1296,7 @@ fun CustomPdfReader(
                         onAspectRatioResolved = { ratio -> pageAspectRatios[pageIdx] = ratio },
                         bitmapCache = bitmapCache,
                         textLayoutCache = textLayoutCache,
+                        onTextLayoutCached = { textLayoutRevision++ },
                         pdfDispatcher = pdfDispatcher,
                         readerTheme = readerTheme,
                         themeBgColor = themeBgColor,
@@ -1128,6 +1367,7 @@ private fun PdfPageBitmapItem(
     onAspectRatioResolved: (Float) -> Unit,
     bitmapCache: LruCache<Int, Bitmap>,
     textLayoutCache: LruCache<Int, PdfPageTextLayout>,
+    onTextLayoutCached: () -> Unit = {},
     pdfDispatcher: CoroutineDispatcher,
     readerTheme: ReaderTheme,
     themeBgColor: Color,
@@ -1229,6 +1469,7 @@ private fun PdfPageBitmapItem(
             onAspectRatioResolved(ratio)
             renderedBitmap = bmp
             textLayout = extractedText
+            onTextLayoutCached()
         }
     }
 

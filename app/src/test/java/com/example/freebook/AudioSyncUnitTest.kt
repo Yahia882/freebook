@@ -392,4 +392,58 @@ class AudioSyncUnitTest {
         assertEquals(-5_000L, shiftMs)
         assertEquals(1, timings.findIndexAtAudioMs(65_000L + shiftMs))
     }
+
+    @Test
+    fun chapterWeightDistribution_resolveWeightPositionReturnsIntraSegmentFraction() {
+        val pdfDist = ChapterWeightDistribution(
+            isPdf = true,
+            isScannedFallback = false,
+            startPageIndex = 10,
+            endPageIndex = 12,
+            startCharOffset = 0,
+            endCharOffset = 0,
+            cumulativeWeights = intArrayOf(200, 600, 1000),
+            segmentPositions = intArrayOf(10, 11, 12)
+        )
+        val pdfMid = pdfDist.resolveWeightPosition(400)
+        assertEquals(11, pdfMid.pageIndex)
+        assertEquals(1, pdfMid.segmentIndex)
+        assertEquals(0.5f, pdfMid.intraSegmentFraction, 0.01f)
+
+        val epubDist = ChapterWeightDistribution(
+            isPdf = false,
+            isScannedFallback = false,
+            startPageIndex = 0,
+            endPageIndex = 0,
+            startCharOffset = 1000,
+            endCharOffset = 2000,
+            cumulativeWeights = intArrayOf(300, 700, 1000),
+            segmentPositions = intArrayOf(1000, 1300, 1650)
+        )
+        val epubMid = epubDist.resolveWeightPosition(500)
+        assertEquals(1, epubMid.segmentIndex)
+        assertEquals(0.5f, epubMid.intraSegmentFraction, 0.01f)
+        assertTrue(epubMid.charOffset in 1470..1480)
+    }
+
+    @Test
+    fun resolveReturnToAudioEdge_doesNotHidePillOnPreviousPageLastWordBeforePageBreak() {
+        // User is on page N+1 [2000..2800]; audio/TTS is still on the last word of page N (char 1995)
+        assertEquals(
+            ReturnToAudioEdge.LEFT,
+            resolveReturnToAudioEdge(
+                isPdf = false, isVerticalScroll = false, isRtl = false,
+                readerPageIndex = 0, readerStartChar = 2000, readerEndChar = 2800,
+                audioPageIndex = 0, audioCharOffset = 1995
+            )
+        )
+        // Once audio actually crosses into [2000..2800], pill hides
+        assertNull(
+            resolveReturnToAudioEdge(
+                isPdf = false, isVerticalScroll = false, isRtl = false,
+                readerPageIndex = 0, readerStartChar = 2000, readerEndChar = 2800,
+                audioPageIndex = 0, audioCharOffset = 2000
+            )
+        )
+    }
 }

@@ -606,7 +606,8 @@ class ReadiumWebViewNavigator : DecorableNavigator {
      */
     fun updateLiveWordHighlight(
         highlight: ActiveWordHighlight?,
-        isDarkSurface: Boolean
+        isDarkSurface: Boolean,
+        viewportCenterRatio: Float = 0.50f
     ) {
         val targetWebView = webView ?: return
         if (!isPageLoaded) return
@@ -617,9 +618,26 @@ class ReadiumWebViewNavigator : DecorableNavigator {
         val script = "window.__readiumSetGpuWordHighlight && window.__readiumSetGpuWordHighlight(" +
             "${highlight.startCharOffset}, ${highlight.endCharOffset}, " +
             "${highlight.estimatedDurationMs.coerceIn(70L, 800L)}, ${highlight.isPaused}, " +
-            "$isDarkSurface, ${highlight.shouldAutoFollow});"
+            "$isDarkSurface, ${highlight.shouldAutoFollow}, " +
+            "${highlight.isWordAccurate}, ${highlight.focusRangeStartChar}, ${highlight.focusRangeEndChar}, " +
+            "$viewportCenterRatio);"
         mainHandler.post {
             targetWebView.evaluateJavascript(script, null)
+        }
+    }
+
+    fun followParagraphPosition(
+        charOffset: Int,
+        isExplicitJump: Boolean = false,
+        viewportCenterRatio: Float = 0.50f
+    ) {
+        val targetWebView = webView ?: return
+        if (!isPageLoaded) return
+        mainHandler.post {
+            targetWebView.evaluateJavascript(
+                "window.__readiumFollowParagraph && window.__readiumFollowParagraph($charOffset, $isExplicitJump, $viewportCenterRatio);",
+                null
+            )
         }
     }
 
@@ -1424,10 +1442,27 @@ $publisherCssTag
     var isTouchActive = false;
     var pagedLocatorTimer = null;
     var scrollSettleTimer = null;
+    var lastAutoScrollTargetY = -1;
+    var lastAutoScrollIssuedTime = 0;
+    var lastCenteredParagraph = null;
 
     window.__readiumClearManualNavGuard = function() {
         lastUserSwipeOrScrollTime = 0;
+        lastCenteredParagraph = null;
+        lastAutoScrollTargetY = -1;
     };
+
+    function resolveScrollCenterRatio(ratio) {
+        return (typeof ratio === 'number' && ratio > 0.25 && ratio < 0.75) ? ratio : 0.50;
+    }
+
+    function scrollViewportToY(desiredY, smooth) {
+        var clampedY = Math.max(0, Math.round(desiredY));
+        lastProgrammaticNavTime = Date.now();
+        lastAutoScrollTargetY = clampedY;
+        lastAutoScrollIssuedTime = lastProgrammaticNavTime;
+        window.scrollTo({ top: clampedY, behavior: smooth ? 'smooth' : 'instant' });
+    }
 
     window.__readiumSetAudioWordTapEnabled = function(enabled) {
         state.isAudioWordTapEnabled = !!enabled;
@@ -2012,6 +2047,8 @@ $publisherCssTag
         state.isPaged = !!cfg.isPaged;
         state.isFixedLayout = !!cfg.isFixedLayout;
         state.isRtl = !!cfg.isRtl;
+        lastCenteredParagraph = null;
+        lastAutoScrollTargetY = -1;
         if (typeof cfg.publisherStyles === 'boolean') {
             state.publisherStyles = cfg.publisherStyles;
         }
@@ -2531,7 +2568,7 @@ $publisherCssTag
         fadeOutPill(gpuPills[1], 130);
     };
 
-    window.__readiumSetGpuWordHighlight = function(startOffset, endOffset, estDurationMs, isPaused, isDark, autoFollow) {
+    window.__readiumSetGpuWordHighlight = function(startOffset, endOffset, estDurationMs, isPaused, isDark, autoFollow, isWordAccurate, focusStart, focusEnd, viewportCenterRatio) {
         var r = measureWordRectInContent(startOffset, endOffset);
         if (!r || r.w <= 0 || r.h <= 0) return;
 
@@ -2559,10 +2596,41 @@ $publisherCssTag
                     }
                 }
             } else {
-                if (r.clientTop < 76 || r.clientBottom > winH - 132) {
-                    lastProgrammaticNavTime = Date.now();
-                    var targetScrollY = Math.max(0, window.scrollY + r.clientTop - Math.round(winH * 0.34));
-                    window.scrollTo({ top: targetScrollY, behavior: 'smooth' });
+                var centerY = Math.round(winH * resolveScrollCenterRatio(viewportCenterRatio));
+                if (isWordAccurate !== false) {
+                    var wordCenterY = r.clientTop + (r.h * 0.5);
+                    var delta = wordCenterY - centerY;
+                    var desiredY = Math.max(0, Math.round(window.scrollY + delta));
+                    var nowScroll = Date.now();
+                    if (Math.abs(delta) > 26 &&
+                        (Math.abs(desiredY - lastAutoScrollTargetY) > 18 || (nowScroll - lastAutoScrollIssuedTime) > 500)
+                    ) {
+                        var smooth = Math.abs(desiredY - window.scrollY) <= winH * 3.5;
+                        scrollViewportToY(desiredY, smooth);
+                    }
+                } else {
+                    var focusOffset = (typeof focusStart === 'number' && focusStart >= 0) ? focusStart : startOffset;
+                    var para = findParagraphForCharOffset(focusOffset);
+                    var paraRect = para ? para.getBoundingClientRect() : null;
+                    if (paraRect && paraRect.height > 0 && paraRect.height <= winH * 0.55) {
+                        var pCenterY = paraRect.top + (paraRect.height * 0.5);
+                        if (para !== lastCenteredParagraph || Math.abs(pCenterY - centerY) > winH * 0.16) {
+                            lastCenteredParagraph = para;
+                            var pDesiredY = Math.max(0, Math.round(window.scrollY + (pCenterY - centerY)));
+                            var pSmooth = Math.abs(pDesiredY - window.scrollY) <= winH * 3.5;
+                            scrollViewportToY(pDesiredY, pSmooth);
+                        }
+                    } else {
+                        var tallWordCenterY = r.clientTop + (r.h * 0.5);
+                        var tallDelta = tallWordCenterY - centerY;
+                        var tallDesiredY = Math.max(0, Math.round(window.scrollY + tallDelta));
+                        var nowTall = Date.now();
+                        if (Math.abs(tallDelta) > winH * 0.14 &&
+                            (Math.abs(tallDesiredY - lastAutoScrollTargetY) > 18 || (nowTall - lastAutoScrollIssuedTime) > 500)
+                        ) {
+                            scrollViewportToY(tallDesiredY, Math.abs(tallDesiredY - window.scrollY) <= winH * 3.5);
+                        }
+                    }
                 }
             }
         }
@@ -2592,6 +2660,79 @@ $publisherCssTag
             };
             animatePillToRect(nextPill, startRect, r, 125, true);
         }
+    };
+
+    window.__readiumFollowParagraph = function(charOffset, isExplicitJump, viewportCenterRatio) {
+        if (isExplicitJump) {
+            lastUserSwipeOrScrollTime = 0;
+            lastCenteredParagraph = null;
+            lastAutoScrollTargetY = -1;
+        } else if (isTouchActive || (Date.now() - lastUserSwipeOrScrollTime) < 600) {
+            return;
+        }
+        state.totalPages = computeTotalPages();
+        var safeOffset = Math.max(0, charOffset || 0);
+        var winW = window.innerWidth;
+        var winH = window.innerHeight;
+
+        if (state.isPaged) {
+            var r = measureJumpRectInContent(safeOffset);
+            if (!isExplicitJump && r && r.clientLeft >= 4 && r.clientRight <= winW - 4) {
+                return;
+            }
+            var stride = getPageStride();
+            var targetPage = state.currentPage;
+            if (r) {
+                targetPage = state.isRtl
+                    ? Math.max(0, Math.floor((stride - 1 - r.x) / stride))
+                    : Math.max(0, Math.floor(r.x / stride));
+            } else {
+                targetPage = findParagraphPage(safeOffset);
+            }
+            targetPage = Math.max(0, Math.min(targetPage, state.totalPages - 1));
+            if (targetPage !== state.currentPage || isExplicitJump) {
+                lastProgrammaticNavTime = Date.now();
+                var animate = Math.abs(targetPage - state.currentPage) <= 2;
+                applyPageTransform(targetPage, animate);
+                if (pagedLocatorTimer) clearTimeout(pagedLocatorTimer);
+                if (animate) {
+                    pagedLocatorTimer = setTimeout(function() {
+                        pagedLocatorTimer = null;
+                        notifyLocator(false, true);
+                    }, 230);
+                } else {
+                    notifyLocator(false, true);
+                }
+            }
+            return;
+        }
+
+        var centerY = Math.round(winH * resolveScrollCenterRatio(viewportCenterRatio));
+        var para = findParagraphForCharOffset(safeOffset);
+        var paraRect = para ? para.getBoundingClientRect() : null;
+        if (paraRect && paraRect.height > 0 && paraRect.height <= winH * 0.55) {
+            var pCenterY = paraRect.top + (paraRect.height * 0.5);
+            if (!isExplicitJump && para === lastCenteredParagraph && Math.abs(pCenterY - centerY) < winH * 0.16) {
+                return;
+            }
+            lastCenteredParagraph = para;
+            var pDesiredY = Math.max(0, Math.round(window.scrollY + (pCenterY - centerY)));
+            var pSmooth = !isExplicitJump || Math.abs(pDesiredY - window.scrollY) <= winH * 3.5;
+            scrollViewportToY(pDesiredY, pSmooth);
+            return;
+        }
+
+        var focusRect = measureJumpRectInContent(safeOffset);
+        var focusY = focusRect
+            ? (focusRect.clientTop + (focusRect.h * 0.5))
+            : (paraRect ? (paraRect.top + (paraRect.height * 0.5)) : centerY);
+        var delta = focusY - centerY;
+        if (!isExplicitJump && Math.abs(delta) < winH * 0.14) {
+            return;
+        }
+        var desiredY = Math.max(0, Math.round(window.scrollY + delta));
+        var smooth = !isExplicitJump || Math.abs(desiredY - window.scrollY) <= winH * 3.5;
+        scrollViewportToY(desiredY, smooth);
     };
 
     function findClosestMark(node, clientX, clientY) {
@@ -2944,9 +3085,13 @@ $publisherCssTag
     window.addEventListener('scroll', function() {
         if (!state.isPaged && !state.isInitialRestorePending) {
             var now = Date.now();
-            var isManualScroll = (now - lastProgrammaticNavTime) > 550 && (now - lastUserTouchScrollTime) < 1500;
+            var isManualScroll = (now - lastProgrammaticNavTime) > 550 &&
+                (now - lastAutoScrollIssuedTime) > 650 &&
+                (now - lastUserTouchScrollTime) < 1500;
             if (isManualScroll) {
                 lastUserSwipeOrScrollTime = now;
+                lastCenteredParagraph = null;
+                lastAutoScrollTargetY = -1;
                 notifyManualNavThrottled();
             }
             notifyLocator(false, false);

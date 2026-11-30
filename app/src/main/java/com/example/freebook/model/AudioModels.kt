@@ -35,6 +35,11 @@ data class ActiveWordHighlight(
     val progressFraction: Float = 0f,
     val isPaused: Boolean = false,
     val shouldAutoFollow: Boolean = true,
+    /** True when backed by native TTS onRangeStart or PackedWordTimings word timestamps; false for estimated cadence. */
+    val isWordAccurate: Boolean = true,
+    /** Enclosing chunk/sentence char span used to center the active passage when [isWordAccurate] is false. */
+    val focusRangeStartChar: Int = startCharOffset,
+    val focusRangeEndChar: Int = endCharOffset,
     val sequenceId: Long = 0L
 ) {
     val isActive: Boolean
@@ -438,6 +443,7 @@ data class AudiobookUiState(
     val isUserDetachedFromSync: Boolean = false,
     val liveAudioPageIndex: Int = -1,
     val liveAudioCharOffset: Int = -1,
+    val liveAudioIntraPageFraction: Float = 0f,
     val activeHighlight: ActiveWordHighlight? = null,
     val isLocalPackInstalled: Boolean = false,
     val localPackDownloadProgress: Int? = null,
