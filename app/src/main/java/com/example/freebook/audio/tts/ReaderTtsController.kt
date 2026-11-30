@@ -5,6 +5,7 @@ import android.media.AudioAttributes
 import android.media.AudioFocusRequest
 import android.media.AudioManager
 import android.os.Build
+import com.example.freebook.audio.sync.ManualDetachTracker
 import com.example.freebook.audio.sync.SyncTarget
 import com.example.freebook.audio.sync.SyncableBook
 import com.example.freebook.audio.sync.TtsSpeechChunk
@@ -92,11 +93,11 @@ class ReaderTtsController(
     private var lastWordTimestampMs: Long = 0L
     private var smoothedWordDurationMs: Long = 220L
     private var highlightSequence: Long = 0L
+    private val detachTracker = ManualDetachTracker()
     private var lastAutoFollowedPageIndex: Int = -1
     private var lastReaderPageIndex: Int = -1
     private var lastReaderStartChar: Int = -1
     private var lastReaderEndChar: Int = -1
-    private var lastProgrammaticJumpMs: Long = 0L
 
     // Exact paused anchor so Play resumes on the exact paused word
     private var pausedPageIndex: Int = 0
@@ -246,7 +247,7 @@ class ReaderTtsController(
      */
     fun jumpToWordAndPlay(pageIndex: Int, charOffset: Int): Boolean {
         if (_uiState.value.isOff || activeEngine == null) return false
-        lastProgrammaticJumpMs = System.currentTimeMillis()
+        detachTracker.reset()
         _uiState.update { it.copy(isUserDetachedFromSync = false) }
         startFrom(pageIndex = pageIndex, charOffset = charOffset, preserveDetached = false)
         return true
@@ -261,14 +262,33 @@ class ReaderTtsController(
         val state = _uiState.value
         if (state.isOff) return
         if (!state.isPlaying && !state.isPaused) return
-        if (!fromExplicitJump && System.currentTimeMillis() - lastProgrammaticJumpMs < 750L) return
-        if (state.isUserDetachedFromSync) return
 
-        _uiState.update {
-            it.copy(
-                isUserDetachedFromSync = true,
-                activeHighlight = it.activeHighlight?.copy(shouldAutoFollow = false)
+        val book = activeBook
+        val ttsPage = state.activeHighlight?.pageIndex
+            ?: if (hasPausedAnchor) pausedPageIndex else state.liveTtsPageIndex
+        val ttsChar = state.activeHighlight?.startCharOffset
+            ?: if (hasPausedAnchor) pausedCharOffset else state.liveTtsCharOffset
+        val isVisible = if (book != null) {
+            isTtsPositionVisibleInViewport(
+                isPdf = book.isPdf,
+                ttsPage = ttsPage,
+                ttsChar = ttsChar,
+                readerPageIndex = lastReaderPageIndex,
+                readerStartChar = lastReaderStartChar,
+                readerEndChar = lastReaderEndChar
             )
+        } else {
+            true
+        }
+
+        val transitioned = detachTracker.onUserManuallyNavigated(isVisible)
+        if (transitioned || !state.isUserDetachedFromSync) {
+            _uiState.update {
+                it.copy(
+                    isUserDetachedFromSync = true,
+                    activeHighlight = it.activeHighlight?.copy(shouldAutoFollow = false)
+                )
+            }
         }
     }
 
@@ -277,14 +297,19 @@ class ReaderTtsController(
      * Automatically clears detached state & hides the return pill when the user manually
      * swipes or scrolls back onto the page where TTS is currently speaking/paused.
      */
-    fun onReaderViewportChanged(pageIndex: Int, startChar: Int, endChar: Int) {
+    fun onReaderViewportChanged(
+        pageIndex: Int,
+        startChar: Int,
+        endChar: Int,
+        isScrollSettled: Boolean = true
+    ) {
         lastReaderPageIndex = pageIndex
         lastReaderStartChar = startChar
         lastReaderEndChar = endChar.coerceAtLeast(startChar)
 
         val book = activeBook ?: return
         val state = _uiState.value
-        if (state.isOff || !state.isUserDetachedFromSync) return
+        if (state.isOff || !detachTracker.isDetached) return
         if (!state.isPlaying && !state.isPaused) return
 
         val ttsPage = state.activeHighlight?.pageIndex
@@ -292,13 +317,19 @@ class ReaderTtsController(
         val ttsChar = state.activeHighlight?.startCharOffset
             ?: if (hasPausedAnchor) pausedCharOffset else state.liveTtsCharOffset
 
-        val isVisible = if (book.isPdf) {
-            ttsPage >= 0 && pageIndex >= 0 && ttsPage == pageIndex
-        } else {
-            ttsChar >= 0 && startChar >= 0 &&
-                ttsChar in (startChar - 12)..(maxOf(lastReaderEndChar, startChar + 1) + 12)
-        }
-        if (isVisible) {
+        val isVisible = isTtsPositionVisibleInViewport(
+            isPdf = book.isPdf,
+            ttsPage = ttsPage,
+            ttsChar = ttsChar,
+            readerPageIndex = pageIndex,
+            readerStartChar = startChar,
+            readerEndChar = lastReaderEndChar
+        )
+        val reattached = detachTracker.onViewportChanged(
+            isAudioVisibleInNewViewport = isVisible,
+            isScrollSettled = isScrollSettled
+        )
+        if (reattached) {
             lastAutoFollowedPageIndex = ttsPage
             _uiState.update {
                 it.copy(
@@ -306,6 +337,22 @@ class ReaderTtsController(
                     activeHighlight = it.activeHighlight?.copy(shouldAutoFollow = !it.isPaused)
                 )
             }
+        }
+    }
+
+    private fun isTtsPositionVisibleInViewport(
+        isPdf: Boolean,
+        ttsPage: Int,
+        ttsChar: Int,
+        readerPageIndex: Int,
+        readerStartChar: Int,
+        readerEndChar: Int
+    ): Boolean {
+        return if (isPdf) {
+            ttsPage >= 0 && readerPageIndex >= 0 && ttsPage == readerPageIndex
+        } else {
+            ttsChar >= 0 && readerStartChar >= 0 &&
+                ttsChar in (readerStartChar - 12)..(maxOf(readerEndChar, readerStartChar + 1) + 12)
         }
     }
 
@@ -318,7 +365,7 @@ class ReaderTtsController(
         val state = _uiState.value
         if (state.isOff) return
 
-        lastProgrammaticJumpMs = System.currentTimeMillis()
+        detachTracker.reset()
         val currentHl = state.activeHighlight
         if (currentHl != null && currentHl.isActive) {
             val refreshed = currentHl.copy(
@@ -375,7 +422,7 @@ class ReaderTtsController(
             engine.stop()
 
             if (!preserveDetached) {
-                lastProgrammaticJumpMs = System.currentTimeMillis()
+                detachTracker.reset()
             }
 
             currentUnitIndex = if (book.isPdf) {
@@ -461,6 +508,7 @@ class ReaderTtsController(
         activeChunkSpokenOffset = 0
         lastAutoFollowedPageIndex = -1
         hasPausedAnchor = false
+        detachTracker.reset()
 
         _uiState.update {
             it.copy(
@@ -526,7 +574,7 @@ class ReaderTtsController(
         scope.launch {
             fallbackCadenceJob?.cancel()
             activeEngine?.stop()
-            lastProgrammaticJumpMs = System.currentTimeMillis()
+            detachTracker.reset()
             _uiState.update { it.copy(isUserDetachedFromSync = false) }
             pendingStartInChunkSpoken = 0
 
@@ -595,7 +643,7 @@ class ReaderTtsController(
         scope.launch {
             fallbackCadenceJob?.cancel()
             activeEngine?.stop()
-            lastProgrammaticJumpMs = System.currentTimeMillis()
+            detachTracker.reset()
             _uiState.update { it.copy(isUserDetachedFromSync = false) }
             pendingStartInChunkSpoken = 0
 
@@ -915,14 +963,16 @@ class ReaderTtsController(
         val safeEnd = endInSpoken.coerceIn(safeStart, chunk.spokenText.length)
         val wordText = chunk.spokenText.substring(safeStart, safeEnd)
 
-        val wasDetached = _uiState.value.isUserDetachedFromSync
-        val caughtUpToViewport = wasDetached && if (book.isPdf) {
-            chunk.pageIndex >= 0 && lastReaderPageIndex >= 0 && chunk.pageIndex == lastReaderPageIndex
-        } else {
-            mapped.first >= 0 && lastReaderStartChar >= 0 &&
-                mapped.first in (lastReaderStartChar - 12)..(maxOf(lastReaderEndChar, lastReaderStartChar + 1) + 12)
-        }
-        val isStillDetached = wasDetached && !caughtUpToViewport
+        val isVisible = isTtsPositionVisibleInViewport(
+            isPdf = book.isPdf,
+            ttsPage = chunk.pageIndex,
+            ttsChar = mapped.first,
+            readerPageIndex = lastReaderPageIndex,
+            readerStartChar = lastReaderStartChar,
+            readerEndChar = lastReaderEndChar
+        )
+        val caughtUpToViewport = detachTracker.onAudioAdvanced(isVisible)
+        val isStillDetached = detachTracker.isDetached
         val shouldFollow = forceScroll || (!isStillDetached && !isPaused)
 
         val hl = ActiveWordHighlight(
@@ -944,7 +994,6 @@ class ReaderTtsController(
 
         if (shouldFollow && (forceScroll || hl.pageIndex != lastAutoFollowedPageIndex)) {
             lastAutoFollowedPageIndex = hl.pageIndex
-            lastProgrammaticJumpMs = System.currentTimeMillis()
         }
 
         _uiState.update {
@@ -952,7 +1001,7 @@ class ReaderTtsController(
                 activeHighlight = hl,
                 liveTtsPageIndex = hl.pageIndex,
                 liveTtsCharOffset = hl.startCharOffset,
-                isUserDetachedFromSync = if (caughtUpToViewport) false else it.isUserDetachedFromSync
+                isUserDetachedFromSync = if (caughtUpToViewport) false else isStillDetached
             )
         }
         book.seekToPosition(

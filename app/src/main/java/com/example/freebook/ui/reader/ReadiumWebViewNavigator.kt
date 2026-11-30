@@ -250,7 +250,7 @@ class ReadiumWebViewNavigator : DecorableNavigator {
     )
     override val currentLocator: StateFlow<Locator> = _currentLocator.asStateFlow()
 
-    var onLocatorUpdated: ((charOffset: Int, endCharOffset: Int, currentPosition: Int, totalPositions: Int, visibleText: String) -> Unit)? = null
+    var onLocatorUpdated: ((charOffset: Int, endCharOffset: Int, currentPosition: Int, totalPositions: Int, visibleText: String, isScrollSettled: Boolean) -> Unit)? = null
     var onSingleTapToggleHud: (() -> Unit)? = null
     var onInitialPositionRestored: (() -> Unit)? = null
     var onUserManualNavigation: (() -> Unit)? = null
@@ -623,6 +623,17 @@ class ReadiumWebViewNavigator : DecorableNavigator {
         }
     }
 
+    fun clearManualNavGuard() {
+        val targetWebView = webView ?: return
+        if (!isPageLoaded) return
+        mainHandler.post {
+            targetWebView.evaluateJavascript(
+                "window.__readiumClearManualNavGuard && window.__readiumClearManualNavGuard();",
+                null
+            )
+        }
+    }
+
     fun clearLiveWordHighlight() {
         val targetWebView = webView ?: return
         if (!isPageLoaded) return
@@ -702,7 +713,8 @@ class ReadiumWebViewNavigator : DecorableNavigator {
             currentPosition: Int,
             totalPositions: Int,
             visibleText: String,
-            isInitialRestore: Boolean
+            isInitialRestore: Boolean,
+            isScrollSettled: Boolean
         ) {
             mainHandler.post {
                 val safePos = currentPosition.coerceAtLeast(1)
@@ -735,7 +747,8 @@ class ReadiumWebViewNavigator : DecorableNavigator {
                     safeEndOffset,
                     safePos,
                     safeTotal,
-                    visibleText
+                    visibleText,
+                    isScrollSettled
                 )
             }
         }
@@ -1407,6 +1420,14 @@ $publisherCssTag
     var lastProgrammaticNavTime = 0;
     var lastUserTouchScrollTime = 0;
     var lastManualNavNotifyTime = 0;
+    var lastUserSwipeOrScrollTime = 0;
+    var isTouchActive = false;
+    var pagedLocatorTimer = null;
+    var scrollSettleTimer = null;
+
+    window.__readiumClearManualNavGuard = function() {
+        lastUserSwipeOrScrollTime = 0;
+    };
 
     window.__readiumSetAudioWordTapEnabled = function(enabled) {
         state.isAudioWordTapEnabled = !!enabled;
@@ -1536,15 +1557,19 @@ $publisherCssTag
             getComputedStyle(document.documentElement).getPropertyValue('--RS__pageMargins')
         ) || 24;
         var probeXs = state.isRtl
-            ? [Math.max(12, winW - rawMargin - 16), Math.round(winW * 0.5), Math.max(12, winW - rawMargin - 48)]
-            : [Math.min(winW - 12, rawMargin + 16), Math.round(winW * 0.5), Math.min(winW - 12, rawMargin + 48)];
-        var probeYs = [74, 108, 150];
+            ? [Math.max(12, winW - rawMargin - 16), Math.round(winW * 0.5), Math.max(12, winW - rawMargin - 48), Math.min(winW - 12, rawMargin + 24)]
+            : [Math.min(winW - 12, rawMargin + 16), Math.round(winW * 0.5), Math.min(winW - 12, rawMargin + 48), Math.max(12, winW - rawMargin - 24)];
+        var probeYs = [68, 96, 130, 168, 212, 264, 324, Math.round(winH * 0.5), Math.round(winH * 0.65)];
         for (var py = 0; py < probeYs.length && !foundFirst; py++) {
             for (var px = 0; px < probeXs.length && !foundFirst; px++) {
                 var hit = resolveWordAtPoint(probeXs[px], probeYs[py]);
                 if (hit && hit.charOffset >= 0) {
-                    firstOffset = hit.charOffset;
-                    foundFirst = true;
+                    var inPagedCol = !state.isPaged || (hit.clientLeft >= -4 && hit.clientRight <= winW + 4);
+                    var inVerticalBounds = hit.clientTop >= 32 && hit.clientTop <= winH - 36;
+                    if (inPagedCol && inVerticalBounds) {
+                        firstOffset = hit.charOffset;
+                        foundFirst = true;
+                    }
                 }
             }
         }
@@ -1573,18 +1598,28 @@ $publisherCssTag
         // Probe bottom edge of the viewport to get accurate page-end char offset even for multi-page paragraphs
         var lastOffset = maxBlockEnd;
         var bottomProbeXs = state.isRtl
-            ? [Math.min(winW - 12, rawMargin + 16), Math.round(winW * 0.5), Math.min(winW - 12, rawMargin + 48)]
-            : [Math.max(12, winW - rawMargin - 16), Math.round(winW * 0.5), Math.max(12, winW - rawMargin - 48)];
-        var bottomProbeYs = [Math.max(60, winH - 74), Math.max(60, winH - 108), Math.max(60, winH - 150)];
+            ? [Math.min(winW - 12, rawMargin + 16), Math.round(winW * 0.5), Math.min(winW - 12, rawMargin + 48), Math.max(12, winW - rawMargin - 24)]
+            : [Math.max(12, winW - rawMargin - 16), Math.round(winW * 0.5), Math.max(12, winW - rawMargin - 48), Math.min(winW - 12, rawMargin + 24)];
+        var bottomProbeYs = [
+            Math.max(60, winH - 68),
+            Math.max(60, winH - 98),
+            Math.max(60, winH - 134),
+            Math.max(60, winH - 180),
+            Math.max(60, winH - 236),
+            Math.round(winH * 0.5)
+        ];
         var foundBottom = false;
         for (var bpy = 0; bpy < bottomProbeYs.length && !foundBottom; bpy++) {
             for (var bpx = 0; bpx < bottomProbeXs.length && !foundBottom; bpx++) {
                 var bHit = resolveWordAtPoint(bottomProbeXs[bpx], bottomProbeYs[bpy]);
                 if (bHit && bHit.charOffset >= firstOffset) {
-                    var bEnd = Math.max(bHit.charOffset, bHit.endCharOffset || bHit.charOffset);
-                    if (maxBlockEnd <= firstOffset || bEnd <= maxBlockEnd + 64) {
-                        lastOffset = bEnd;
-                        foundBottom = true;
+                    var bInPagedCol = !state.isPaged || (bHit.clientLeft >= -4 && bHit.clientRight <= winW + 4);
+                    if (bInPagedCol) {
+                        var bEnd = Math.max(bHit.charOffset, bHit.endCharOffset || bHit.charOffset);
+                        if (maxBlockEnd <= firstOffset || bEnd <= maxBlockEnd + 64) {
+                            lastOffset = bEnd;
+                            foundBottom = true;
+                        }
                     }
                 }
             }
@@ -1614,7 +1649,7 @@ $publisherCssTag
         };
     }
 
-    function notifyLocator(isInitialRestore) {
+    function notifyLocator(isInitialRestore, isScrollSettled) {
         state.totalPages = computeTotalPages();
         var loc = computeCurrentViewportLocator();
         if (!isInitialRestore) {
@@ -1623,6 +1658,7 @@ $publisherCssTag
         var posOneBased = state.isPaged
             ? (state.currentPage + 1)
             : Math.min(state.totalPages, Math.floor(window.scrollY / Math.max(1, window.innerHeight)) + 1);
+        var settledFlag = (isScrollSettled !== false);
         if (window.ReadiumBridge && window.ReadiumBridge.onLocatorChanged) {
             window.ReadiumBridge.onLocatorChanged(
                 state.currentCharOffset,
@@ -1630,7 +1666,8 @@ $publisherCssTag
                 posOneBased,
                 state.totalPages,
                 loc.visibleText,
-                !!isInitialRestore
+                !!isInitialRestore,
+                settledFlag
             );
         }
     }
@@ -1924,6 +1961,7 @@ $publisherCssTag
 
     window.__readiumJumpToCharOffset = function(targetOffset) {
         lastProgrammaticNavTime = Date.now();
+        lastUserSwipeOrScrollTime = 0;
         state.currentCharOffset = Math.max(0, targetOffset || 0);
         state.totalPages = computeTotalPages();
         if (state.isPaged) {
@@ -2497,8 +2535,10 @@ $publisherCssTag
         var r = measureWordRectInContent(startOffset, endOffset);
         if (!r || r.w <= 0 || r.h <= 0) return;
 
-        // Auto page-turn or smooth scroll ONLY when autoFollow is enabled (user has not detached to browse freely)
-        if (autoFollow !== false) {
+        // Auto page-turn or smooth scroll ONLY when autoFollow is enabled AND the user hasn't
+        // just initiated a manual swipe/scroll (closes the async JS-bridge race across touchend).
+        var recentlyManuallyNavigated = isTouchActive || (Date.now() - lastUserSwipeOrScrollTime) < 600;
+        if (autoFollow !== false && !recentlyManuallyNavigated) {
             var winW = window.innerWidth;
             var winH = window.innerHeight;
             if (state.isPaged) {
@@ -2511,7 +2551,11 @@ $publisherCssTag
                     if (targetPage !== state.currentPage) {
                         lastProgrammaticNavTime = Date.now();
                         applyPageTransform(targetPage, true);
-                        setTimeout(function() { notifyLocator(false); }, 230);
+                        if (pagedLocatorTimer) clearTimeout(pagedLocatorTimer);
+                        pagedLocatorTimer = setTimeout(function() {
+                            pagedLocatorTimer = null;
+                            notifyLocator(false, true);
+                        }, 230);
                     }
                 }
             } else {
@@ -2602,8 +2646,11 @@ $publisherCssTag
         var raw = para.dataset.rawText || para.textContent || "";
         if (!raw.length) return null;
         var pStart = getBlockStart(para);
+        var pEnd = getBlockEnd(para);
+        var canonSpan = Math.max(1, pEnd - pStart);
+        var domLen = raw.length;
         var local = getCharOffsetInParagraph(para, container, offset);
-        local = Math.max(0, Math.min(local, raw.length - 1));
+        local = Math.max(0, Math.min(local, domLen - 1));
 
         // If caret landed on whitespace/punctuation, step slightly toward nearest word char
         if (isWordBoundaryChar(raw.charAt(local))) {
@@ -2611,10 +2658,10 @@ $publisherCssTag
                 local = local - 1;
             } else {
                 var fwd = local;
-                while (fwd < raw.length && isWordBoundaryChar(raw.charAt(fwd)) && fwd - local < 16) {
+                while (fwd < domLen && isWordBoundaryChar(raw.charAt(fwd)) && fwd - local < 16) {
                     fwd++;
                 }
-                if (fwd < raw.length && !isWordBoundaryChar(raw.charAt(fwd))) {
+                if (fwd < domLen && !isWordBoundaryChar(raw.charAt(fwd))) {
                     local = fwd;
                 }
             }
@@ -2625,13 +2672,40 @@ $publisherCssTag
             wStart--;
         }
         var wEnd = local;
-        while (wEnd < raw.length && !isWordBoundaryChar(raw.charAt(wEnd))) {
+        while (wEnd < domLen && !isWordBoundaryChar(raw.charAt(wEnd))) {
             wEnd++;
         }
+        function domLocalToCanon(localPos) {
+            if (domLen <= 0) return pStart;
+            if (Math.abs(domLen - canonSpan) <= 2) {
+                return Math.min(pEnd, pStart + localPos);
+            }
+            return Math.min(pEnd, pStart + Math.round(localPos * (canonSpan / domLen)));
+        }
+        var canonStart = domLocalToCanon(wStart);
+        var canonEnd = Math.max(canonStart + 1, domLocalToCanon(wEnd));
+        var hitRect = null;
+        try {
+            var hr = document.createRange();
+            var nodeLen = container.nodeValue ? container.nodeValue.length : 0;
+            if (container.nodeType === 3 && nodeLen > 0) {
+                var rStart = Math.max(0, Math.min(offset, nodeLen - 1));
+                var rEnd = Math.min(nodeLen, rStart + 1);
+                hr.setStart(container, rStart);
+                hr.setEnd(container, rEnd);
+                var hRects = hr.getClientRects();
+                if (hRects && hRects.length > 0) hitRect = hRects[0];
+            }
+        } catch (err) {}
         var wordText = raw.slice(wStart, wEnd).trim();
         return {
-            charOffset: pStart + wStart,
-            text: wordText
+            charOffset: canonStart,
+            endCharOffset: canonEnd,
+            text: wordText,
+            clientLeft: hitRect ? hitRect.left : clientX,
+            clientRight: hitRect ? hitRect.right : clientX,
+            clientTop: hitRect ? hitRect.top : clientY,
+            clientBottom: hitRect ? hitRect.bottom : clientY
         };
     }
 
@@ -2663,6 +2737,13 @@ $publisherCssTag
         }
     }, true);
 
+    function notifyManualNavImmediate() {
+        lastManualNavNotifyTime = Date.now();
+        if (window.ReadiumBridge && window.ReadiumBridge.onManualNavigation) {
+            window.ReadiumBridge.onManualNavigation();
+        }
+    }
+
     function notifyManualNavThrottled() {
         var now = Date.now();
         if (now - lastManualNavNotifyTime < 250) return;
@@ -2683,6 +2764,7 @@ $publisherCssTag
     var pendingSingleTapTimer = null;
 
     document.addEventListener('touchstart', function(e) {
+        isTouchActive = true;
         if (!e.touches || e.touches.length !== 1) {
             touchMoved = true;
             return;
@@ -2693,6 +2775,24 @@ $publisherCssTag
         touchMoved = false;
     }, { passive: true });
 
+    function scheduleScrollSettleNotify(delayMs) {
+        if (state.isPaged || state.isInitialRestorePending) return;
+        if (scrollSettleTimer) clearTimeout(scrollSettleTimer);
+        scrollSettleTimer = setTimeout(function() {
+            scrollSettleTimer = null;
+            if (!isTouchActive) {
+                notifyLocator(false, true);
+            }
+        }, delayMs);
+    }
+
+    document.addEventListener('touchcancel', function() {
+        isTouchActive = false;
+        if (!state.isPaged && touchMoved) {
+            scheduleScrollSettleNotify(140);
+        }
+    }, { passive: true });
+
     document.addEventListener('touchmove', function(e) {
         if (!e.touches || e.touches.length !== 1) return;
         var dx = e.touches[0].clientX - touchStartX;
@@ -2700,13 +2800,16 @@ $publisherCssTag
         if (Math.hypot(dx, dy) > 12) {
             touchMoved = true;
             if (!state.isPaged && Math.abs(dy) > 16) {
-                lastUserTouchScrollTime = Date.now();
+                var nowMove = Date.now();
+                lastUserTouchScrollTime = nowMove;
+                lastUserSwipeOrScrollTime = nowMove;
                 notifyManualNavThrottled();
             }
         }
     }, { passive: true });
 
     document.addEventListener('touchend', function(e) {
+        isTouchActive = false;
         var now = Date.now();
         var duration = now - touchStartTime;
         var touch = (e.changedTouches && e.changedTouches[0]) ? e.changedTouches[0] : null;
@@ -2736,6 +2839,7 @@ $publisherCssTag
                     if (window.getSelection) window.getSelection().removeAllRanges();
                 }, 35);
                 if (tappedWord && tappedWord.charOffset >= 0 && window.ReadiumBridge && window.ReadiumBridge.onWordDoubleTap) {
+                    lastUserSwipeOrScrollTime = 0;
                     window.ReadiumBridge.onWordDoubleTap(tappedWord.charOffset, tappedWord.text || "");
                     return;
                 }
@@ -2754,7 +2858,8 @@ $publisherCssTag
                         var tHref = targetLink.getAttribute('data-r2-target-href') || '';
                         var tFrag = targetLink.getAttribute('data-r2-target-frag') || '';
                         if (tHref.length > 0) {
-                            notifyManualNavThrottled();
+                            lastUserSwipeOrScrollTime = Date.now();
+                            notifyManualNavImmediate();
                             window.__readiumJumpToHref(tHref, tFrag, -1, true);
                         }
                         return;
@@ -2805,6 +2910,10 @@ $publisherCssTag
             return;
         }
 
+        if (!state.isPaged && touchMoved) {
+            scheduleScrollSettleNotify(140);
+        }
+
         if (state.isPaged && !hasSelection && Math.abs(dx) > Math.abs(dy) * 1.3 && Math.abs(dx) > 36) {
             if (pendingSingleTapTimer) {
                 clearTimeout(pendingSingleTapTimer);
@@ -2817,19 +2926,31 @@ $publisherCssTag
             } else {
                 nextDelta = dx < 0 ? 1 : -1;
             }
-            applyPageTransform(state.currentPage + nextDelta, true);
-            notifyManualNavThrottled();
-            setTimeout(function() { notifyLocator(false); }, 230);
+            state.totalPages = computeTotalPages();
+            var targetPage = Math.max(0, Math.min(state.currentPage + nextDelta, state.totalPages - 1));
+            if (targetPage !== state.currentPage) {
+                lastUserSwipeOrScrollTime = Date.now();
+                applyPageTransform(targetPage, true);
+                notifyManualNavImmediate();
+                if (pagedLocatorTimer) clearTimeout(pagedLocatorTimer);
+                pagedLocatorTimer = setTimeout(function() {
+                    pagedLocatorTimer = null;
+                    notifyLocator(false, true);
+                }, 230);
+            }
         }
     }, { passive: true });
 
     window.addEventListener('scroll', function() {
         if (!state.isPaged && !state.isInitialRestorePending) {
             var now = Date.now();
-            if ((now - lastProgrammaticNavTime) > 550 && (now - lastUserTouchScrollTime) < 1500) {
+            var isManualScroll = (now - lastProgrammaticNavTime) > 550 && (now - lastUserTouchScrollTime) < 1500;
+            if (isManualScroll) {
+                lastUserSwipeOrScrollTime = now;
                 notifyManualNavThrottled();
             }
-            notifyLocator(false);
+            notifyLocator(false, false);
+            scheduleScrollSettleNotify(180);
         }
     }, { passive: true });
 

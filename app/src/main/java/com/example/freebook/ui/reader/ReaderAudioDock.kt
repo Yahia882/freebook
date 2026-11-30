@@ -82,6 +82,7 @@ import com.example.freebook.audio.sync.AudiobookClipSnapshot
 import com.example.freebook.audio.sync.AudiobookSyncController
 import com.example.freebook.audio.sync.EpubSyncableBook
 import com.example.freebook.audio.sync.PdfSyncableBook
+import com.example.freebook.audio.sync.SyncAnchorResult
 import com.example.freebook.audio.sync.SyncChapter
 import com.example.freebook.audio.sync.SyncableBook
 import com.example.freebook.audio.tts.AndroidSystemTtsEngine
@@ -134,7 +135,8 @@ class ReaderAudioStateHolder(
     val showSleepTimerSheet: Boolean,
     val setShowSleepTimerSheet: (Boolean) -> Unit,
     val showAudiobookManagerSheet: Boolean,
-    val setShowAudiobookManagerSheet: (Boolean) -> Unit
+    val setShowAudiobookManagerSheet: (Boolean) -> Unit,
+    val onClearManualNavGuard: () -> Unit = {}
 ) {
     val isAudioWordTapEnabled: Boolean
         get() = !ttsState.isOff || audiobookState.hasAudio
@@ -144,16 +146,23 @@ class ReaderAudioStateHolder(
         audiobookController.onUserManuallyScrolledBook(fromExplicitJump = fromExplicitJump)
     }
 
-    fun onReaderViewportChanged(pageIndex: Int, startChar: Int, endChar: Int) {
+    fun onReaderViewportChanged(
+        pageIndex: Int,
+        startChar: Int,
+        endChar: Int,
+        isScrollSettled: Boolean = true
+    ) {
         ttsController.onReaderViewportChanged(
             pageIndex = pageIndex,
             startChar = startChar,
-            endChar = endChar
+            endChar = endChar,
+            isScrollSettled = isScrollSettled
         )
         audiobookController.onReaderViewportChanged(
             pageIndex = pageIndex,
             startChar = startChar,
-            endChar = endChar
+            endChar = endChar,
+            isScrollSettled = isScrollSettled
         )
     }
 
@@ -354,7 +363,12 @@ fun rememberReaderAudioState(
         showSleepTimerSheet = showSleepTimerSheet,
         setShowSleepTimerSheet = { showSleepTimerSheet = it },
         showAudiobookManagerSheet = showAudiobookManagerSheet,
-        setShowAudiobookManagerSheet = { showAudiobookManagerSheet = it }
+        setShowAudiobookManagerSheet = { showAudiobookManagerSheet = it },
+        onClearManualNavGuard = {
+            if (book.layoutType == PublicationLayoutType.REFLOWABLE) {
+                readiumNavigator.clearManualNavGuard()
+            }
+        }
     )
 }
 
@@ -827,6 +841,7 @@ private fun ExpandedAudioDockContent(
                 .pointerInput(isTtsMode, audiobookState.totalDurationMs) {
                     detectTapGestures { offset ->
                         val frac = (offset.x / size.width.toFloat().coerceAtLeast(1f)).coerceIn(0f, 1f)
+                        audioState.onClearManualNavGuard()
                         if (isTtsMode) audioState.ttsController.seekToFraction(frac)
                         else audioState.audiobookController.seekToFraction(frac)
                     }
@@ -835,6 +850,7 @@ private fun ExpandedAudioDockContent(
                     detectHorizontalDragGestures { change, _ ->
                         change.consume()
                         val frac = (change.position.x / size.width.toFloat().coerceAtLeast(1f)).coerceIn(0f, 1f)
+                        audioState.onClearManualNavGuard()
                         if (isTtsMode) audioState.ttsController.seekToFraction(frac)
                         else audioState.audiobookController.seekToFraction(frac)
                     }
@@ -924,6 +940,7 @@ private fun ExpandedAudioDockContent(
                     .size(40.dp)
                     .clip(CircleShape)
                     .clickable {
+                        audioState.onClearManualNavGuard()
                         if (isTtsMode) audioState.ttsController.skipSentence(-1)
                         else audioState.audiobookController.skipByMs(-15_000L)
                     },
@@ -963,6 +980,7 @@ private fun ExpandedAudioDockContent(
                     .size(40.dp)
                     .clip(CircleShape)
                     .clickable {
+                        audioState.onClearManualNavGuard()
                         if (isTtsMode) audioState.ttsController.skipSentence(1)
                         else audioState.audiobookController.skipByMs(15_000L)
                     },
@@ -1331,6 +1349,7 @@ fun ReaderAudioOverlaysAndSheets(
 
     val pillLabel = if (isTtsDetached) "TTS" else "Audio"
     val onReturnToAudioClick: () -> Unit = {
+        audioState.onClearManualNavGuard()
         if (isTtsDetached) {
             audioState.ttsController.reattachFollowSync()
         } else {
@@ -1525,6 +1544,7 @@ fun ReaderAudioOverlaysAndSheets(
                 }
             },
             onPlayTrack = { trackId ->
+                audioState.onClearManualNavGuard()
                 audioState.audiobookController.playTrack(trackId, autoPlay = true)
                 audioState.setShowAudiobookManagerSheet(false)
             },
@@ -1566,15 +1586,17 @@ fun ReaderAudioOverlaysAndSheets(
                 }
             },
             onCalibrateSyncHere = {
-                val ok = audioState.audiobookController.calibrateSyncHere(
+                val result = audioState.audiobookController.calibrateSyncHere(
                     currentPageIndex = currentPdfPageIndex,
-                    currentCharOffset = currentCharOffset
+                    currentCharOffset = currentCharOffset,
+                    currentVisibleEndCharOffset = currentVisibleEndCharOffset
                 )
-                Toast.makeText(
-                    context,
-                    if (ok) "Sync anchor saved at current position" else "Map the active audio chapter first",
-                    Toast.LENGTH_SHORT
-                ).show()
+                val toastMessage = when (result) {
+                    is SyncAnchorResult.Saved -> "Sync anchor saved at current position (${result.audioPositionLabel})"
+                    SyncAnchorResult.NoActiveMapping -> "Map the active audio chapter first"
+                    is SyncAnchorResult.OutOfMappedRange -> "Current page is outside the active chapter (${result.mappedRangeLabel})"
+                }
+                Toast.makeText(context, toastMessage, Toast.LENGTH_SHORT).show()
             },
             onClearAnchors = { mappingId ->
                 coroutineScope.launch {

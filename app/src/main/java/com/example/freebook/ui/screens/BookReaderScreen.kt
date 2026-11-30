@@ -538,7 +538,7 @@ fun BookReaderScreen(
         onInitialPositionRestored = {
             isInitialPositionRestored = true
         },
-        onLocatorUpdated = { offset, endOffset, posOneBased, totalPos, visibleText ->
+        onLocatorUpdated = { offset, endOffset, posOneBased, totalPos, visibleText, isScrollSettled ->
             if (posOneBased != derivedCurrentPosition) {
                 tappedHighlightId = null
             }
@@ -552,7 +552,8 @@ fun BookReaderScreen(
             audioState.onReaderViewportChanged(
                 pageIndex = 0,
                 startChar = offset,
-                endChar = currentVisibleEndCharOffset
+                endChar = currentVisibleEndCharOffset,
+                isScrollSettled = isScrollSettled
             )
             if (isInitialPositionRestored && latestTotalChars > 0) {
                 latestOnLocatorChanged(
@@ -819,7 +820,7 @@ fun BookReaderScreen(
                     derivedTotalPositions = totalPages
                     isPdfDocumentReady = true
                 },
-                onPageChanged = { pageIndex, totalPages, progressPercent ->
+                onPageChanged = { pageIndex, totalPages, progressPercent, isScrollSettled ->
                     val pageNumber = (pageIndex + 1).coerceIn(1, totalPages.coerceAtLeast(1))
                     if (pageNumber != derivedCurrentPosition) {
                         tappedHighlightId = null
@@ -834,7 +835,8 @@ fun BookReaderScreen(
                     audioState.onReaderViewportChanged(
                         pageIndex = pageIndex,
                         startChar = 0,
-                        endChar = 0
+                        endChar = 0,
+                        isScrollSettled = isScrollSettled
                     )
                     latestOnLocatorChanged(
                         0,
@@ -3128,7 +3130,7 @@ fun BookReaderScreen(
 private fun SideEffectOrUpdateNavigatorCallbacks(
     navigator: ReadiumWebViewNavigator,
     onInitialPositionRestored: () -> Unit,
-    onLocatorUpdated: (charOffset: Int, endCharOffset: Int, currentPosition: Int, totalPositions: Int, visibleText: String) -> Unit,
+    onLocatorUpdated: (charOffset: Int, endCharOffset: Int, currentPosition: Int, totalPositions: Int, visibleText: String, isScrollSettled: Boolean) -> Unit,
     onSingleTapToggleHud: () -> Unit,
     onUserManualNavigation: () -> Unit = {},
     onWordDoubleTap: (charOffset: Int, wordText: String) -> Unit = { _, _ -> },
@@ -3145,8 +3147,8 @@ private fun SideEffectOrUpdateNavigatorCallbacks(
 
     DisposableEffect(navigator) {
         navigator.onInitialPositionRestored = { latestOnInitialRestored() }
-        navigator.onLocatorUpdated = { offset, endOffset, pos, total, text ->
-            latestOnLocatorUpdated(offset, endOffset, pos, total, text)
+        navigator.onLocatorUpdated = { offset, endOffset, pos, total, text, isScrollSettled ->
+            latestOnLocatorUpdated(offset, endOffset, pos, total, text, isScrollSettled)
         }
         navigator.onSingleTapToggleHud = { latestOnSingleTap() }
         navigator.onUserManualNavigation = { latestOnManualNav() }

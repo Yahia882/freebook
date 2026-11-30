@@ -429,3 +429,84 @@ class PdfSyncableBook(
 }
 
 fun isFixedPdfBook(book: Book): Boolean = book.layoutType == PublicationLayoutType.FIXED
+
+/**
+ * Edge-triggered manual-detach state machine shared by [AudiobookSyncController] and
+ * [com.example.freebook.audio.tts.ReaderTtsController].
+ *
+ * Guarantees that:
+ * - Audio/TTS ticks firing during a manual swipe or scroll transition—before the reader reports
+ *   its new viewport (e.g. during the 230ms EPUB CSS page-turn animation or mid-PDF drag)—never
+ *   falsely trigger "caught up to viewport" against the stale reading-page bounds.
+ * - Once the reader actually moves away from the live audio/TTS position, auto-reattach is armed:
+ *   either navigating back onto the reading page OR letting playback naturally advance into the
+ *   user's settled viewport clears detach and hides the return pill.
+ */
+internal class ManualDetachTracker {
+    var isDetached: Boolean = false
+        private set
+    var pendingPostDetachViewport: Boolean = false
+        private set
+    var hasObservedViewportAway: Boolean = false
+        private set
+
+    fun reset() {
+        isDetached = false
+        pendingPostDetachViewport = false
+        hasObservedViewportAway = false
+    }
+
+    /**
+     * Marks a user-initiated swipe, scroll, or explicit jump.
+     * @return `true` if this transitioned from attached -> detached.
+     */
+    fun onUserManuallyNavigated(isAudioVisibleInKnownViewport: Boolean): Boolean {
+        if (isDetached) {
+            // Preserve hasObservedViewportAway so swiping back to the reading page still
+            // auto-hides the return pill when the post-swipe viewport settles.
+            pendingPostDetachViewport = true
+            return false
+        }
+        isDetached = true
+        pendingPostDetachViewport = true
+        hasObservedViewportAway = !isAudioVisibleInKnownViewport
+        return true
+    }
+
+    /**
+     * Called when the reader updates its visible viewport.
+     * @param isScrollSettled `true` once a page-turn animation or drag/fling has settled.
+     * @return `true` if detach was cleared (user returned to the reading page or cancelled drag).
+     */
+    fun onViewportChanged(
+        isAudioVisibleInNewViewport: Boolean,
+        isScrollSettled: Boolean = true
+    ): Boolean {
+        if (!isDetached) return false
+        pendingPostDetachViewport = false
+        if (!isAudioVisibleInNewViewport) {
+            hasObservedViewportAway = true
+            return false
+        }
+        if (hasObservedViewportAway || isScrollSettled) {
+            reset()
+            return true
+        }
+        return false
+    }
+
+    /**
+     * Called when audio/TTS advances to a new position while playing.
+     * Only clears detach when we have already confirmed the user moved away from the reading
+     * viewport and playback has subsequently caught up into their settled viewport.
+     */
+    fun onAudioAdvanced(isNewAudioVisibleInKnownViewport: Boolean): Boolean {
+        if (!isDetached) return false
+        if (pendingPostDetachViewport || !hasObservedViewportAway) return false
+        if (isNewAudioVisibleInKnownViewport) {
+            reset()
+            return true
+        }
+        return false
+    }
+}

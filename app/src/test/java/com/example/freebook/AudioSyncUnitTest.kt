@@ -1,9 +1,11 @@
 package com.example.freebook
 
 import com.example.freebook.audio.playback.AudiobookRepository
+import com.example.freebook.audio.sync.AudiobookSyncController
 import com.example.freebook.audio.sync.BookWordTokenizer
 import com.example.freebook.audio.sync.ChapterWeightDistribution
 import com.example.freebook.audio.sync.EpubSyncableBook
+import com.example.freebook.audio.sync.ManualDetachTracker
 import com.example.freebook.model.Book
 import com.example.freebook.model.PackedWordTimings
 import com.example.freebook.model.SyncAnchor
@@ -11,6 +13,7 @@ import com.example.freebook.ui.reader.ReturnToAudioEdge
 import com.example.freebook.ui.reader.resolveReturnToAudioEdge
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
@@ -289,5 +292,104 @@ class AudioSyncUnitTest {
                 audioPageIndex = 0, audioCharOffset = 2350
             )
         )
+    }
+
+    @Test
+    fun manualDetachTracker_ignoresStaleReadingPageTicksUntilPostSwipeViewportSettles() {
+        val tracker = ManualDetachTracker()
+
+        // 1. User swipes 1 page away from the reading page: detach starts while viewport is still stale
+        assertTrue(tracker.onUserManuallyNavigated(isAudioVisibleInKnownViewport = true))
+        assertTrue(tracker.isDetached)
+        assertTrue(tracker.pendingPostDetachViewport)
+
+        // 2. Audio/TTS ticks during the 230ms CSS swipe transition still see the stale reading page
+        //    and MUST NOT falsely clear detach.
+        assertFalse(tracker.onAudioAdvanced(isNewAudioVisibleInKnownViewport = true))
+        assertTrue(tracker.isDetached)
+
+        // 3. Post-swipe locator arrives for the adjacent page (1 page away, audio not visible)
+        assertFalse(tracker.onViewportChanged(isAudioVisibleInNewViewport = false, isScrollSettled = true))
+        assertTrue(tracker.isDetached)
+        assertFalse(tracker.pendingPostDetachViewport)
+        assertTrue(tracker.hasObservedViewportAway)
+
+        // 4. Audio still on previous page -> stays detached
+        assertFalse(tracker.onAudioAdvanced(isNewAudioVisibleInKnownViewport = false))
+        assertTrue(tracker.isDetached)
+
+        // 5. Audio naturally crosses into the user's settled page -> auto-reattaches
+        assertTrue(tracker.onAudioAdvanced(isNewAudioVisibleInKnownViewport = true))
+        assertFalse(tracker.isDetached)
+
+        // 6. Detach again, go away, then user manually swipes back onto the reading page
+        assertTrue(tracker.onUserManuallyNavigated(isAudioVisibleInKnownViewport = true))
+        assertFalse(tracker.onViewportChanged(isAudioVisibleInNewViewport = false, isScrollSettled = true))
+        assertFalse(tracker.onUserManuallyNavigated(isAudioVisibleInKnownViewport = false))
+        assertTrue(tracker.onViewportChanged(isAudioVisibleInNewViewport = true, isScrollSettled = true))
+        assertFalse(tracker.isDetached)
+
+        // 7. Mid-scroll on the reading page stays detached while actively dragging, then re-attaches if settled on same page
+        assertTrue(tracker.onUserManuallyNavigated(isAudioVisibleInKnownViewport = true))
+        assertFalse(tracker.onViewportChanged(isAudioVisibleInNewViewport = true, isScrollSettled = false))
+        assertTrue(tracker.isDetached)
+        assertTrue(tracker.onViewportChanged(isAudioVisibleInNewViewport = true, isScrollSettled = true))
+        assertFalse(tracker.isDetached)
+    }
+
+    @Test
+    fun interpolateWeightWithAnchors_holdsPdfPageAcrossClockJitterAroundAnchor() {
+        val dist = ChapterWeightDistribution(
+            isPdf = true,
+            isScannedFallback = false,
+            startPageIndex = 10,
+            endPageIndex = 12,
+            startCharOffset = 0,
+            endCharOffset = 0,
+            cumulativeWeights = intArrayOf(300, 650, 1000),
+            segmentPositions = intArrayOf(10, 11, 12)
+        )
+        val anchors = listOf(SyncAnchor(audioMs = 60_000L, bookPageIndex = 11, bookCharOffset = 0))
+
+        // Exact anchor timestamp and ±250ms MediaController jitter must stay on page 11
+        for (sampleMs in listOf(59_750L, 59_950L, 60_000L, 60_150L, 60_250L)) {
+            val w = AudiobookSyncController.interpolateWeightWithAnchors(
+                audioMs = sampleMs,
+                chapterDurationMs = 120_000L,
+                anchors = anchors,
+                dist = dist
+            )
+            assertEquals("Expected page 11 at ${sampleMs}ms", 11 to 0, dist.resolveWeightToPosition(w))
+        }
+
+        // Genuinely scrubbing earlier than the jitter window smoothly resolves back to page 10
+        val earlierWeight = AudiobookSyncController.interpolateWeightWithAnchors(
+            audioMs = 30_000L,
+            chapterDurationMs = 120_000L,
+            anchors = anchors,
+            dist = dist
+        )
+        assertEquals(10 to 0, dist.resolveWeightToPosition(earlierWeight))
+    }
+
+    @Test
+    fun resolveAlignmentTimeShiftMs_calibratesWordAlignedTimingsToUserAnchor() {
+        val timings = PackedWordTimings(
+            wordIndices = intArrayOf(0, 1, 2),
+            startMs = intArrayOf(10_000, 60_000, 90_000),
+            endMs = intArrayOf(10_400, 60_500, 90_500),
+            pageIndices = intArrayOf(10, 11, 12),
+            startChars = intArrayOf(0, 0, 0),
+            endChars = intArrayOf(5, 5, 5)
+        )
+
+        // No anchors -> zero shift
+        assertEquals(0L, AudiobookSyncController.resolveAlignmentTimeShiftMs(emptyList(), timings))
+
+        // Real audio is at 65s when the narrator starts page 11 (which timings had at 60s) -> -5s shift
+        val anchors = listOf(SyncAnchor(audioMs = 65_000L, bookPageIndex = 11, bookCharOffset = 0, createdAt = 1L))
+        val shiftMs = AudiobookSyncController.resolveAlignmentTimeShiftMs(anchors, timings)
+        assertEquals(-5_000L, shiftMs)
+        assertEquals(1, timings.findIndexAtAudioMs(65_000L + shiftMs))
     }
 }

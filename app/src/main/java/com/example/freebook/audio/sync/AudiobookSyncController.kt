@@ -54,6 +54,12 @@ data class AudiobookClipSnapshot(
     val quotedText: String
 )
 
+sealed class SyncAnchorResult {
+    data class Saved(val audioPositionLabel: String) : SyncAnchorResult()
+    data object NoActiveMapping : SyncAnchorResult()
+    data class OutOfMappedRange(val mappedRangeLabel: String) : SyncAnchorResult()
+}
+
 /**
  * Coordinates Media3 multi-file audiobook playback with the unified [SyncResolver]:
  *
@@ -95,11 +101,19 @@ class AudiobookSyncController(
     // Runtime SyncResolver caches keyed by mappingId
     private val packedTimingsCache = HashMap<String, PackedWordTimings>()
     private val weightDistCache = HashMap<String, ChapterWeightDistribution>()
+    private val alignmentTimeShiftCache = HashMap<String, Long>()
+    private val pendingAnchorWrites = HashMap<String, Pair<Long, List<SyncAnchor>>>()
+    private val detachTracker = ManualDetachTracker()
+    private var syncEpoch: Long = 0L
+    private var anchorWriteSeq: Long = 0L
     private var lastDispatchedWordIdx: Int = -1
     private var lastDispatchedMappingId: String? = null
     private var lastAutoPageIndex: Int = -1
     private var lastAutoCharOffset: Int = -1
     private var lastProgrammaticSeekMs: Long = 0L
+    private var lastCalibratedMappingId: String? = null
+    private var lastCalibratedAudioMs: Long = 0L
+    private var lastCalibratedWallMs: Long = 0L
     private var highlightSeq: Long = 0L
     private var lastReaderPageIndex: Int = -1
     private var lastReaderStartChar: Int = -1
@@ -196,9 +210,18 @@ class AudiobookSyncController(
         bundleJob?.cancel()
         packedTimingsCache.clear()
         weightDistCache.clear()
+        alignmentTimeShiftCache.clear()
+        pendingAnchorWrites.clear()
+        detachTracker.reset()
+        syncEpoch++
         loadedPlaylistSignature = ""
         lastDispatchedWordIdx = -1
         lastDispatchedMappingId = null
+        lastAutoPageIndex = -1
+        lastAutoCharOffset = -1
+        lastCalibratedMappingId = null
+        lastCalibratedAudioMs = 0L
+        lastCalibratedWallMs = 0L
         activeBook = syncableBook
 
         if (syncableBook == null) {
@@ -220,10 +243,20 @@ class AudiobookSyncController(
 
         bundleJob = scope.launch {
             repository.observeBookBundle(bookId).collect { bundle ->
-                currentBundle = bundle
-                rebuildPlaylistOrder(bundle)
+                val mergedMappings = if (pendingAnchorWrites.isEmpty()) {
+                    bundle.mappings
+                } else {
+                    bundle.mappings.map { m ->
+                        val pending = pendingAnchorWrites[m.id]?.second
+                        if (pending != null) m.copy(anchors = pending) else m
+                    }
+                }
+                val effectiveBundle = bundle.copy(mappings = mergedMappings)
+                currentBundle = effectiveBundle
+                rebuildPlaylistOrder(effectiveBundle)
+                alignmentTimeShiftCache.clear()
                 // Invalidate cached timings/weights for mappings whose alignment updated
-                bundle.alignments.forEach { (mappingId, rec) ->
+                effectiveBundle.alignments.forEach { (mappingId, rec) ->
                     if (rec.status == AlignmentStatus.READY || rec.status == AlignmentStatus.NEEDS_CLOUD_RECOMMENDED) {
                         packedTimingsCache.remove(mappingId)
                     }
@@ -231,10 +264,10 @@ class AudiobookSyncController(
                 _uiState.update { state ->
                     state.copy(
                         bookId = bookId,
-                        groups = bundle.groups,
+                        groups = effectiveBundle.groups,
                         tracks = orderedTracks,
-                        mappings = bundle.mappings,
-                        alignments = bundle.alignments,
+                        mappings = effectiveBundle.mappings,
+                        alignments = effectiveBundle.alignments,
                         totalDurationMs = totalPlaylistDurationMs
                     )
                 }
@@ -308,6 +341,12 @@ class AudiobookSyncController(
             }
         }
         val offsetInTrack = (clamped - trackGlobalOffsetsMs[targetIdx]).coerceAtLeast(0L)
+        syncEpoch++
+        lastCalibratedMappingId = null
+        if (_uiState.value.followSyncEnabled) {
+            detachTracker.reset()
+            _uiState.update { it.copy(isUserDetachedFromSync = false) }
+        }
         p.seekTo(targetIdx, offsetInTrack)
         lastDispatchedWordIdx = -1
         refreshPositionSnapshot()
@@ -319,6 +358,12 @@ class AudiobookSyncController(
         if (idx < 0) return
         val p = ensurePlayerReady()
         syncPlaylistIntoPlayer(autoRestoreState = false)
+        syncEpoch++
+        lastCalibratedMappingId = null
+        if (_uiState.value.followSyncEnabled) {
+            detachTracker.reset()
+            _uiState.update { it.copy(isUserDetachedFromSync = false) }
+        }
         p.seekTo(idx, 0L)
         if (autoPlay) {
             onWillStartPlayback()
@@ -345,6 +390,8 @@ class AudiobookSyncController(
     }
 
     fun setFollowSyncEnabled(enabled: Boolean) {
+        syncEpoch++
+        detachTracker.reset()
         _uiState.update {
             it.copy(
                 followSyncEnabled = enabled,
@@ -362,13 +409,32 @@ class AudiobookSyncController(
      * Pauses auto-follow gracefully instead of fighting the user's finger.
      */
     fun onUserManuallyScrolledBook(fromExplicitJump: Boolean = false) {
-        if (!_uiState.value.isPlaying || !_uiState.value.followSyncEnabled) return
-        if (!fromExplicitJump && System.currentTimeMillis() - lastProgrammaticSeekMs < 800L) return
-        _uiState.update {
-            it.copy(
-                isUserDetachedFromSync = true,
-                activeHighlight = it.activeHighlight?.copy(shouldAutoFollow = false)
+        val state = _uiState.value
+        if (!state.isPlaying || !state.followSyncEnabled) return
+        val book = activeBook
+        val isAudioCurrentlyVisible = if (book != null) {
+            isPositionVisibleInViewport(
+                isPdf = book.isPdf,
+                audioPageIndex = state.liveAudioPageIndex,
+                audioCharOffset = state.liveAudioCharOffset,
+                readerPageIndex = lastReaderPageIndex,
+                readerStartChar = lastReaderStartChar,
+                readerEndChar = lastReaderEndChar
             )
+        } else {
+            true
+        }
+        syncEpoch++
+        val transitioned = detachTracker.onUserManuallyNavigated(
+            isAudioVisibleInKnownViewport = isAudioCurrentlyVisible
+        )
+        if (transitioned || !state.isUserDetachedFromSync) {
+            _uiState.update {
+                it.copy(
+                    isUserDetachedFromSync = true,
+                    activeHighlight = it.activeHighlight?.copy(shouldAutoFollow = false)
+                )
+            }
         }
     }
 
@@ -393,23 +459,32 @@ class AudiobookSyncController(
      * If the user manually navigated BACK onto the page where the audiobook is currently playing,
      * automatically clears [AudiobookUiState.isUserDetachedFromSync] so the return pill hides and sync resumes.
      */
-    fun onReaderViewportChanged(pageIndex: Int, startChar: Int, endChar: Int) {
+    fun onReaderViewportChanged(
+        pageIndex: Int,
+        startChar: Int,
+        endChar: Int,
+        isScrollSettled: Boolean = true
+    ) {
         lastReaderPageIndex = pageIndex
         lastReaderStartChar = startChar
         lastReaderEndChar = endChar.coerceAtLeast(startChar)
 
         val book = activeBook ?: return
         val state = _uiState.value
-        if (!state.isUserDetachedFromSync || !state.isPlaying) return
-        if (isPositionVisibleInViewport(
-                isPdf = book.isPdf,
-                audioPageIndex = state.liveAudioPageIndex,
-                audioCharOffset = state.liveAudioCharOffset,
-                readerPageIndex = pageIndex,
-                readerStartChar = startChar,
-                readerEndChar = lastReaderEndChar
-            )
-        ) {
+        if (!detachTracker.isDetached || !state.isPlaying) return
+        val isVisible = isPositionVisibleInViewport(
+            isPdf = book.isPdf,
+            audioPageIndex = state.liveAudioPageIndex,
+            audioCharOffset = state.liveAudioCharOffset,
+            readerPageIndex = pageIndex,
+            readerStartChar = startChar,
+            readerEndChar = lastReaderEndChar
+        )
+        val reattached = detachTracker.onViewportChanged(
+            isAudioVisibleInNewViewport = isVisible,
+            isScrollSettled = isScrollSettled
+        )
+        if (reattached) {
             lastAutoPageIndex = state.liveAudioPageIndex
             lastAutoCharOffset = state.liveAudioCharOffset
             _uiState.update {
@@ -441,6 +516,8 @@ class AudiobookSyncController(
      * Snaps the reader immediately back to the live audiobook word/page ("Return to Audio").
      */
     fun reattachSyncToAudio() {
+        syncEpoch++
+        detachTracker.reset()
         _uiState.update { it.copy(isUserDetachedFromSync = false, followSyncEnabled = true) }
         lastAutoPageIndex = -1
         lastAutoCharOffset = -1
@@ -450,13 +527,45 @@ class AudiobookSyncController(
     /**
      * 1-tap "Sync Here" anchor calibration: pins current live audio timestamp to the user's
      * current book position (page/charOffset) inside the active mapped chapter or track.
+     *
+     * Validates that the user's current visible page falls within the active track's mapped range
+     * so calibrating outside the mapped chapter never snaps the reader to another page.
      */
-    fun calibrateSyncHere(currentPageIndex: Int, currentCharOffset: Int): Boolean {
-        val book = activeBook ?: return false
-        val p = player ?: return false
-        val activeIdx = p.currentMediaItemIndex.takeIf { it in orderedTracks.indices } ?: return false
+    fun calibrateSyncHere(
+        currentPageIndex: Int,
+        currentCharOffset: Int,
+        currentVisibleEndCharOffset: Int = currentCharOffset
+    ): SyncAnchorResult {
+        val book = activeBook ?: return SyncAnchorResult.NoActiveMapping
+        val p = player ?: return SyncAnchorResult.NoActiveMapping
+        val activeIdx = p.currentMediaItemIndex.takeIf { it in orderedTracks.indices }
+            ?: return SyncAnchorResult.NoActiveMapping
         val track = orderedTracks[activeIdx]
-        val mapping = AudiobookMappingResolver.resolveForTrack(track, currentBundle.mappings) ?: return false
+        val mapping = AudiobookMappingResolver.resolveForTrack(track, currentBundle.mappings)
+            ?: return SyncAnchorResult.NoActiveMapping
+
+        val anchorPageIndex: Int
+        val anchorCharOffset: Int
+        if (book.isPdf) {
+            if (currentPageIndex !in mapping.bookStartPageIndex..mapping.bookEndPageIndex) {
+                val rangeLabel = "Pages ${mapping.bookStartPageIndex + 1}–${mapping.bookEndPageIndex + 1}"
+                return SyncAnchorResult.OutOfMappedRange(rangeLabel)
+            }
+            anchorPageIndex = currentPageIndex
+            anchorCharOffset = 0
+        } else {
+            val visStart = currentCharOffset.coerceAtLeast(0)
+            val visEnd = currentVisibleEndCharOffset.coerceAtLeast(visStart)
+            val mapStart = mapping.bookStartCharOffset.coerceAtLeast(0)
+            val mapEnd = mapping.bookEndCharOffset.coerceAtLeast(mapStart)
+            if (visEnd < mapStart || visStart > mapEnd) {
+                val rangeLabel = mapping.bookChapterTitle.ifBlank { "mapped chapter" }
+                return SyncAnchorResult.OutOfMappedRange(rangeLabel)
+            }
+            anchorPageIndex = 0
+            anchorCharOffset = visStart.coerceIn(mapStart, mapEnd)
+        }
+
         val chapterAudioMs = if (mapping.isTrackLevel) {
             p.currentPosition.coerceAtLeast(0L)
         } else {
@@ -465,8 +574,8 @@ class AudiobookSyncController(
 
         val newAnchor = SyncAnchor(
             audioMs = chapterAudioMs,
-            bookPageIndex = currentPageIndex,
-            bookCharOffset = currentCharOffset
+            bookPageIndex = anchorPageIndex,
+            bookCharOffset = anchorCharOffset
         )
         val mergedAnchors = SyncAnchor.mergeMonotonic(
             existing = mapping.anchors,
@@ -474,33 +583,51 @@ class AudiobookSyncController(
             isPdf = book.isPdf
         )
 
-        // Immediately update in-memory bundle and last-synced position BEFORE clearing detach state,
-        // so the 40ms sync ticker NEVER reads stale pre-anchor Room state and jumps back a page.
+        // Immediately invalidate any in-flight sync coroutine & protect optimistic in-memory anchors
+        // from pre-write Room Flow emissions before clearing detach state.
+        syncEpoch++
+        val writeToken = ++anchorWriteSeq
+        pendingAnchorWrites[mapping.id] = writeToken to mergedAnchors
+        alignmentTimeShiftCache.remove(mapping.id)
+
         val updatedMappings = currentBundle.mappings.map { m ->
             if (m.id == mapping.id) m.copy(anchors = mergedAnchors) else m
         }
         currentBundle = currentBundle.copy(mappings = updatedMappings)
-        lastAutoPageIndex = currentPageIndex
-        lastAutoCharOffset = currentCharOffset
+        detachTracker.reset()
+        lastAutoPageIndex = anchorPageIndex
+        lastAutoCharOffset = anchorCharOffset
+        lastDispatchedWordIdx = -1
         lastProgrammaticSeekMs = System.currentTimeMillis()
+        lastCalibratedMappingId = mapping.id
+        lastCalibratedAudioMs = chapterAudioMs
+        lastCalibratedWallMs = lastProgrammaticSeekMs
+        val timeLabel = formatMs(chapterAudioMs)
+
         _uiState.update {
             it.copy(
                 mappings = updatedMappings,
                 isUserDetachedFromSync = false,
-                liveAudioPageIndex = currentPageIndex,
-                liveAudioCharOffset = currentCharOffset,
-                statusNotice = "Synced audio (${formatMs(chapterAudioMs)}) to current position"
+                liveAudioPageIndex = anchorPageIndex,
+                liveAudioCharOffset = anchorCharOffset,
+                statusNotice = "Synced audio ($timeLabel) to current position"
             )
         }
 
         scope.launch {
-            repository.addSyncAnchor(
-                mappingId = mapping.id,
-                anchor = newAnchor,
-                isPdf = book.isPdf
-            )
+            try {
+                repository.addSyncAnchor(
+                    mappingId = mapping.id,
+                    anchor = newAnchor,
+                    isPdf = book.isPdf
+                )
+            } finally {
+                if (pendingAnchorWrites[mapping.id]?.first == writeToken) {
+                    pendingAnchorWrites.remove(mapping.id)
+                }
+            }
         }
-        return true
+        return SyncAnchorResult.Saved(timeLabel)
     }
 
     /**
@@ -529,6 +656,9 @@ class AudiobookSyncController(
         val firstGlobalTrackIdx = orderedTracks.indexOfFirst { it.id == targetTracks.first().id }
         if (firstGlobalTrackIdx < 0) return false
 
+        syncEpoch++
+        detachTracker.reset()
+        lastCalibratedMappingId = null
         _uiState.update { it.copy(isUserDetachedFromSync = false, followSyncEnabled = true) }
         lastProgrammaticSeekMs = System.currentTimeMillis()
 
@@ -536,10 +666,13 @@ class AudiobookSyncController(
             val startGlobalMs = trackGlobalOffsetsMs[firstGlobalTrackIdx]
             val scopeDurationMs = targetTracks.sumOf { it.effectiveDurationMs }.coerceAtLeast(1L)
 
-            // 1. Exact ms lookup if word alignment is cached
+            // 1. Exact ms lookup if word alignment is cached (honoring any user Sync Anchor time shift)
             val timings = getOrLoadTimings(mapping.id)
             val exactChapterMs = if (!timings.isEmpty()) {
-                timings.findAudioMsForBookPosition(pageIndex, charOffset)
+                timings.findAudioMsForBookPosition(pageIndex, charOffset)?.let { alignedMs ->
+                    val shiftMs = getOrComputeAlignmentTimeShiftMs(mapping, timings)
+                    (alignedMs - shiftMs).coerceIn(0L, scopeDurationMs)
+                }
             } else {
                 null
             }
@@ -754,13 +887,27 @@ class AudiobookSyncController(
 
         val idx = p.currentMediaItemIndex.takeIf { it in orderedTracks.indices } ?: return
         val track = orderedTracks[idx]
-        val mapping = AudiobookMappingResolver.resolveForTrack(track, currentBundle.mappings) ?: return
-        val chapterAudioMs = if (mapping.isTrackLevel) {
+        val initialMapping = AudiobookMappingResolver.resolveForTrack(track, currentBundle.mappings) ?: return
+        val rawChapterAudioMs = if (initialMapping.isTrackLevel) {
             p.currentPosition.coerceAtLeast(0L)
         } else {
             computeChapterAudioPositionMs(track.groupId, idx, p.currentPosition)
         }
-        val chapterDurationMs = if (mapping.isTrackLevel) {
+        val nowWallMs = System.currentTimeMillis()
+        // Guard against MediaController local-clock extrapolation adjusting slightly backward
+        // right after tapping Sync Anchor, which could dip below a PDF page boundary.
+        val chapterAudioMs = if (
+            !forcePageJump &&
+            initialMapping.id == lastCalibratedMappingId &&
+            (nowWallMs - lastCalibratedWallMs) < 1_500L &&
+            rawChapterAudioMs < lastCalibratedAudioMs &&
+            (lastCalibratedAudioMs - rawChapterAudioMs) <= 400L
+        ) {
+            lastCalibratedAudioMs
+        } else {
+            rawChapterAudioMs
+        }
+        val chapterDurationMs = if (initialMapping.isTrackLevel) {
             track.effectiveDurationMs.coerceAtLeast(p.duration.coerceAtLeast(1L))
         } else {
             orderedTracks
@@ -769,16 +916,22 @@ class AudiobookSyncController(
                 .coerceAtLeast(p.duration.coerceAtLeast(1L))
         }
 
+        val epoch = syncEpoch
         scope.launch {
-            val alignRecord = currentBundle.alignments[mapping.id]
+            val alignRecord = currentBundle.alignments[initialMapping.id]
             val hasWordAlignment = alignRecord != null &&
                 (alignRecord.status == AlignmentStatus.READY ||
                     alignRecord.status == AlignmentStatus.NEEDS_CLOUD_RECOMMENDED)
 
             if (hasWordAlignment) {
-                val timings = getOrLoadTimings(mapping.id)
+                val timings = getOrLoadTimings(initialMapping.id)
+                if (epoch != syncEpoch) return@launch
+                val mapping = AudiobookMappingResolver.resolveForTrack(track, currentBundle.mappings)
+                    ?: return@launch
                 if (!timings.isEmpty()) {
-                    val found = timings.findIndexAtAudioMs(chapterAudioMs)
+                    val shiftMs = getOrComputeAlignmentTimeShiftMs(mapping, timings)
+                    val effectiveAudioMs = (chapterAudioMs + shiftMs).coerceAtLeast(0L)
+                    val found = timings.findIndexAtAudioMs(effectiveAudioMs)
                     if (found < 0) {
                         // Audio is inside an intro/outro/skipped gap: gently fade out word pill
                         if (_uiState.value.activeHighlight != null) {
@@ -789,7 +942,7 @@ class AudiobookSyncController(
 
                     val wordStartMs = timings.startMs[found]
                     val wordEndMs = timings.endMs[found].coerceAtLeast(wordStartMs + 60)
-                    val wordProgress = ((chapterAudioMs - wordStartMs).toFloat() / (wordEndMs - wordStartMs).toFloat())
+                    val wordProgress = ((effectiveAudioMs - wordStartMs).toFloat() / (wordEndMs - wordStartMs).toFloat())
                         .coerceIn(0f, 1f)
 
                     if (mapping.id != lastDispatchedMappingId || found != lastDispatchedWordIdx || forcePageJump) {
@@ -799,8 +952,7 @@ class AudiobookSyncController(
                         val startChar = timings.startChars[found]
                         val endChar = timings.endChars[found]
 
-                        val wasDetached = _uiState.value.isUserDetachedFromSync
-                        val caughtUpToViewport = wasDetached && isPositionVisibleInViewport(
+                        val isVisible = isPositionVisibleInViewport(
                             isPdf = book.isPdf,
                             audioPageIndex = pageIdx,
                             audioCharOffset = startChar,
@@ -808,7 +960,8 @@ class AudiobookSyncController(
                             readerStartChar = lastReaderStartChar,
                             readerEndChar = lastReaderEndChar
                         )
-                        val isStillDetached = wasDetached && !caughtUpToViewport
+                        val caughtUpToViewport = detachTracker.onAudioAdvanced(isVisible)
+                        val isStillDetached = detachTracker.isDetached
                         val shouldFollowNow = forcePageJump ||
                             (_uiState.value.followSyncEnabled && !isStillDetached)
                         val hl = ActiveWordHighlight(
@@ -827,7 +980,7 @@ class AudiobookSyncController(
                                 activeHighlight = hl,
                                 liveAudioPageIndex = pageIdx,
                                 liveAudioCharOffset = startChar,
-                                isUserDetachedFromSync = if (caughtUpToViewport) false else it.isUserDetachedFromSync
+                                isUserDetachedFromSync = if (caughtUpToViewport) false else isStillDetached
                             )
                         }
                         if (shouldFollowNow && (forcePageJump || pageIdx != lastAutoPageIndex)) {
@@ -850,7 +1003,10 @@ class AudiobookSyncController(
             }
 
             // Tier-0 Free Instant Sync: piecewise linear interpolation across Sync Anchors + weighted chapter distribution
-            val dist = getOrBuildWeightDistribution(book, mapping)
+            val dist = getOrBuildWeightDistribution(book, initialMapping)
+            if (epoch != syncEpoch) return@launch
+            val mapping = AudiobookMappingResolver.resolveForTrack(track, currentBundle.mappings)
+                ?: return@launch
             val targetWeight = interpolateWeightWithAnchors(
                 audioMs = chapterAudioMs,
                 chapterDurationMs = chapterDurationMs,
@@ -862,24 +1018,29 @@ class AudiobookSyncController(
             val prevLivePage = _uiState.value.liveAudioPageIndex
             val prevLiveChar = _uiState.value.liveAudioCharOffset
             val livePositionChanged = targetPage != prevLivePage || targetChar != prevLiveChar
-            val wasDetached = _uiState.value.isUserDetachedFromSync
-            // Auto-reattach if live audio naturally crossed into the page the user is viewing
-            val caughtUpToViewport = wasDetached && livePositionChanged && isPositionVisibleInViewport(
-                isPdf = book.isPdf,
-                audioPageIndex = targetPage,
-                audioCharOffset = targetChar,
-                readerPageIndex = lastReaderPageIndex,
-                readerStartChar = lastReaderStartChar,
-                readerEndChar = lastReaderEndChar
-            )
-            val isStillDetached = wasDetached && !caughtUpToViewport
+            // Edge-triggered auto-reattach: only fires once the user's viewport was observed away
+            // from audio and live audio subsequently crossed into their settled viewport.
+            val caughtUpToViewport = if (livePositionChanged) {
+                val isVisible = isPositionVisibleInViewport(
+                    isPdf = book.isPdf,
+                    audioPageIndex = targetPage,
+                    audioCharOffset = targetChar,
+                    readerPageIndex = lastReaderPageIndex,
+                    readerStartChar = lastReaderStartChar,
+                    readerEndChar = lastReaderEndChar
+                )
+                detachTracker.onAudioAdvanced(isVisible)
+            } else {
+                false
+            }
+            val isStillDetached = detachTracker.isDetached
 
             if (livePositionChanged || caughtUpToViewport) {
                 _uiState.update {
                     it.copy(
                         liveAudioPageIndex = targetPage,
                         liveAudioCharOffset = targetChar,
-                        isUserDetachedFromSync = if (caughtUpToViewport) false else it.isUserDetachedFromSync
+                        isUserDetachedFromSync = if (caughtUpToViewport) false else isStillDetached
                     )
                 }
             }
@@ -888,8 +1049,12 @@ class AudiobookSyncController(
                 return@launch
             }
 
+            val jumpInFlight = (System.currentTimeMillis() - lastProgrammaticSeekMs) < 400L
             val changed = if (book.isPdf) {
                 targetPage != lastAutoPageIndex
+            } else if (lastReaderStartChar >= 0 && lastReaderEndChar > lastReaderStartChar) {
+                val visibleNow = targetChar in (lastReaderStartChar - 12)..(lastReaderEndChar + 12)
+                !visibleNow && !jumpInFlight
             } else {
                 kotlin.math.abs(targetChar - lastAutoCharOffset) > 120
             }
@@ -911,43 +1076,15 @@ class AudiobookSyncController(
         }
     }
 
-    /**
-     * Piecewise linear interpolation between user Sync Anchors `(0ms -> 0 weight) ... (anchor_i) ... (T -> totalWeight)`.
-     */
-    private fun interpolateWeightWithAnchors(
-        audioMs: Long,
-        chapterDurationMs: Long,
-        anchors: List<SyncAnchor>,
-        dist: ChapterWeightDistribution
-    ): Int {
-        val totalDur = chapterDurationMs.coerceAtLeast(1L)
-        val totalW = dist.totalWeight
-        val clampedMs = audioMs.coerceIn(0L, totalDur)
-
-        if (anchors.isEmpty()) {
-            return ((clampedMs.toDouble() / totalDur.toDouble()) * totalW).toInt()
-        }
-
-        // Build ordered knot points (timeMs -> weight)
-        var prevTime = 0L
-        var prevWeight = 0
-        for (a in anchors) {
-            val t = a.audioMs.coerceIn(0L, totalDur)
-            val w = dist.weightAtPosition(a.bookPageIndex, a.bookCharOffset)
-            if (clampedMs <= t) {
-                val spanT = (t - prevTime).coerceAtLeast(1L)
-                val frac = (clampedMs - prevTime).toDouble() / spanT.toDouble()
-                return (prevWeight + frac * (w - prevWeight)).toInt().coerceIn(0, totalW)
-            }
-            if (t >= prevTime && w >= prevWeight) {
-                prevTime = t
-                prevWeight = w
-            }
-        }
-
-        val tailT = (totalDur - prevTime).coerceAtLeast(1L)
-        val frac = (clampedMs - prevTime).toDouble() / tailT.toDouble()
-        return (prevWeight + frac * (totalW - prevWeight)).toInt().coerceIn(0, totalW)
+    private fun getOrComputeAlignmentTimeShiftMs(
+        mapping: AudiobookChapterMapping,
+        timings: PackedWordTimings
+    ): Long {
+        if (mapping.anchors.isEmpty()) return 0L
+        alignmentTimeShiftCache[mapping.id]?.let { return it }
+        val computed = resolveAlignmentTimeShiftMs(mapping.anchors, timings)
+        alignmentTimeShiftCache[mapping.id] = computed
+        return computed
     }
 
     private fun maybePrefetchNextChapterAlignment() {
@@ -1034,6 +1171,69 @@ class AudiobookSyncController(
     }
 
     companion object {
+        private const val ANCHOR_KNOT_JITTER_TOLERANCE_MS = 250L
+
+        /**
+         * Piecewise linear interpolation between user Sync Anchors `(0ms -> 0 weight) ... (anchor_i) ... (T -> totalWeight)`.
+         * Holds exact anchor weight within ±[ANCHOR_KNOT_JITTER_TOLERANCE_MS] of any knot so tiny
+         * MediaController clock corrections never dip 1 weight unit below a PDF page boundary.
+         */
+        internal fun interpolateWeightWithAnchors(
+            audioMs: Long,
+            chapterDurationMs: Long,
+            anchors: List<SyncAnchor>,
+            dist: ChapterWeightDistribution
+        ): Int {
+            val totalDur = chapterDurationMs.coerceAtLeast(1L)
+            val totalW = dist.totalWeight
+            val clampedMs = audioMs.coerceIn(0L, totalDur)
+
+            if (anchors.isEmpty()) {
+                return ((clampedMs.toDouble() / totalDur.toDouble()) * totalW).toInt().coerceIn(0, totalW)
+            }
+
+            var prevTime = 0L
+            var prevWeight = 0
+            for (a in anchors) {
+                val t = a.audioMs.coerceIn(0L, totalDur)
+                val w = dist.weightAtPosition(a.bookPageIndex, a.bookCharOffset)
+                if (kotlin.math.abs(clampedMs - t) <= ANCHOR_KNOT_JITTER_TOLERANCE_MS) {
+                    return w.coerceIn(0, totalW)
+                }
+                if (clampedMs < t) {
+                    val spanT = (t - prevTime).coerceAtLeast(1L)
+                    val frac = ((clampedMs - prevTime).toDouble() / spanT.toDouble()).coerceIn(0.0, 1.0)
+                    return kotlin.math.round(prevWeight + frac * (w - prevWeight)).toInt().coerceIn(0, totalW)
+                }
+                if (t >= prevTime && w >= prevWeight) {
+                    prevTime = t
+                    prevWeight = w
+                }
+            }
+
+            val tailT = (totalDur - prevTime).coerceAtLeast(1L)
+            val frac = ((clampedMs - prevTime).toDouble() / tailT.toDouble()).coerceIn(0.0, 1.0)
+            return kotlin.math.round(prevWeight + frac * (totalW - prevWeight)).toInt().coerceIn(0, totalW)
+        }
+
+        /**
+         * Computes a calibration time-shift (ms) for word-aligned [PackedWordTimings] from the
+         * most recent user [SyncAnchor] so Sync Anchor adjusts word-aligned playback instead of
+         * being ignored.
+         */
+        internal fun resolveAlignmentTimeShiftMs(
+            anchors: List<SyncAnchor>,
+            timings: PackedWordTimings
+        ): Long {
+            if (anchors.isEmpty() || timings.isEmpty()) return 0L
+            val latestAnchor = anchors.maxByOrNull { it.createdAt } ?: return 0L
+            val alignedMsAtAnchorBookPos = timings.findAudioMsForBookPosition(
+                pageIndex = latestAnchor.bookPageIndex,
+                charOffset = latestAnchor.bookCharOffset
+            ) ?: return 0L
+            return alignedMsAtAnchorBookPos - latestAnchor.audioMs
+        }
+
         fun formatMs(ms: Long): String {
             val totalSec = (ms / 1000L).coerceAtLeast(0L)
             val hrs = totalSec / 3600

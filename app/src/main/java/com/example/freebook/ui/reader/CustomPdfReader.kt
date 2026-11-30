@@ -23,6 +23,7 @@ import androidx.compose.foundation.gestures.calculateZoom
 import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.gestures.detectDragGesturesAfterLongPress
 import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.interaction.DragInteraction
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.PaddingValues
@@ -49,7 +50,6 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
-import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -537,7 +537,7 @@ fun CustomPdfReader(
     readerTheme: ReaderTheme,
     isRtl: Boolean,
     onDocumentReady: (totalPages: Int) -> Unit,
-    onPageChanged: (pageIndex: Int, totalPages: Int, progressPercent: Float) -> Unit,
+    onPageChanged: (pageIndex: Int, totalPages: Int, progressPercent: Float, isScrollSettled: Boolean) -> Unit,
     onSingleTap: () -> Unit,
     onHighlightSelection: (pageNumberOneBased: Int, startCharOffset: Int, endCharOffset: Int, selectedText: String) -> Unit,
     onAddNoteForSelection: (pageNumberOneBased: Int, startCharOffset: Int, endCharOffset: Int, selectedText: String) -> Unit,
@@ -603,7 +603,6 @@ fun CustomPdfReader(
     var activePageIndex by remember(book.id) {
         mutableIntStateOf(book.currentPageIndex.coerceAtLeast(0))
     }
-    var programmaticJumpUntilMs by remember(book.id) { mutableLongStateOf(0L) }
 
     // Active text selection state shared across pages
     var activeSelection by remember(book.id) { mutableStateOf<PdfActiveSelection?>(null) }
@@ -737,7 +736,7 @@ fun CustomPdfReader(
         (configuration.screenWidthDp * density.density).roundToInt().coerceAtLeast(360)
     }
 
-    fun emitProgress(pageIdx: Int) {
+    fun emitProgress(pageIdx: Int, isScrollSettled: Boolean = true) {
         val safeIdx = pageIdx.coerceIn(0, (totalPages - 1).coerceAtLeast(0))
         if (safeIdx != activePageIndex) {
             activeSelection = null
@@ -749,7 +748,7 @@ fun CustomPdfReader(
         } else {
             ((safeIdx + 1).toFloat() / totalPages.toFloat() * 100f).coerceIn(0.1f, 99.9f)
         }
-        latestOnPageChanged(safeIdx, totalPages, progressPercent)
+        latestOnPageChanged(safeIdx, totalPages, progressPercent, isScrollSettled)
     }
 
     Box(
@@ -853,16 +852,36 @@ fun CustomPdfReader(
                 )
 
                 LaunchedEffect(loadedDoc, listState) {
+                    var userInitiatedScroll = false
+
                     latestOnBindNavigator?.invoke { targetPageOneBased ->
                         val targetIdx = (targetPageOneBased - 1).coerceIn(0, totalPages - 1)
                         coroutineScope.launch {
-                            programmaticJumpUntilMs = System.currentTimeMillis() + 650L
+                            userInitiatedScroll = false
                             zoomScale = 1f
                             panOffset = Offset.Zero
                             activeSelection = null
                             isDraggingSelection = false
                             listState.scrollToItem(targetIdx)
-                            emitProgress(targetIdx)
+                            emitProgress(targetIdx, isScrollSettled = true)
+                        }
+                    }
+
+                    // DragInteraction is only emitted by real user touch drags, never programmatic scrollToItem.
+                    launch {
+                        listState.interactionSource.interactions.collect { interaction ->
+                            when (interaction) {
+                                is DragInteraction.Start -> {
+                                    userInitiatedScroll = true
+                                    latestOnUserManualPageChange()
+                                }
+                                is DragInteraction.Stop, is DragInteraction.Cancel -> {
+                                    if (userInitiatedScroll && !listState.isScrollInProgress) {
+                                        userInitiatedScroll = false
+                                        emitProgress(listState.firstVisibleItemIndex, isScrollSettled = true)
+                                    }
+                                }
+                            }
                         }
                     }
 
@@ -870,8 +889,9 @@ fun CustomPdfReader(
                         snapshotFlow { listState.isScrollInProgress }
                             .distinctUntilChanged()
                             .collect { isScrolling ->
-                                if (isScrolling && System.currentTimeMillis() > programmaticJumpUntilMs) {
-                                    latestOnUserManualPageChange()
+                                if (!isScrolling && userInitiatedScroll) {
+                                    userInitiatedScroll = false
+                                    emitProgress(listState.firstVisibleItemIndex, isScrollSettled = true)
                                 }
                             }
                     }
@@ -879,10 +899,7 @@ fun CustomPdfReader(
                     snapshotFlow { listState.firstVisibleItemIndex }
                         .distinctUntilChanged()
                         .collect { visibleIdx ->
-                            if (visibleIdx != activePageIndex && System.currentTimeMillis() > programmaticJumpUntilMs) {
-                                latestOnUserManualPageChange()
-                            }
-                            emitProgress(visibleIdx)
+                            emitProgress(visibleIdx, isScrollSettled = !userInitiatedScroll)
                         }
                 }
 
@@ -969,16 +986,36 @@ fun CustomPdfReader(
                 )
 
                 LaunchedEffect(loadedDoc, pagerState) {
+                    var userInitiatedScroll = false
+
                     latestOnBindNavigator?.invoke { targetPageOneBased ->
                         val targetIdx = (targetPageOneBased - 1).coerceIn(0, totalPages - 1)
                         coroutineScope.launch {
-                            programmaticJumpUntilMs = System.currentTimeMillis() + 650L
+                            userInitiatedScroll = false
                             zoomScale = 1f
                             panOffset = Offset.Zero
                             activeSelection = null
                             isDraggingSelection = false
                             pagerState.scrollToPage(targetIdx)
-                            emitProgress(targetIdx)
+                            emitProgress(targetIdx, isScrollSettled = true)
+                        }
+                    }
+
+                    // DragInteraction is only emitted by real user touch drags, never programmatic scrollToPage.
+                    launch {
+                        pagerState.interactionSource.interactions.collect { interaction ->
+                            when (interaction) {
+                                is DragInteraction.Start -> {
+                                    userInitiatedScroll = true
+                                    latestOnUserManualPageChange()
+                                }
+                                is DragInteraction.Stop, is DragInteraction.Cancel -> {
+                                    if (userInitiatedScroll && !pagerState.isScrollInProgress) {
+                                        userInitiatedScroll = false
+                                        emitProgress(pagerState.currentPage, isScrollSettled = true)
+                                    }
+                                }
+                            }
                         }
                     }
 
@@ -986,8 +1023,9 @@ fun CustomPdfReader(
                         snapshotFlow { pagerState.isScrollInProgress }
                             .distinctUntilChanged()
                             .collect { isScrolling ->
-                                if (isScrolling && System.currentTimeMillis() > programmaticJumpUntilMs) {
-                                    latestOnUserManualPageChange()
+                                if (!isScrolling && userInitiatedScroll) {
+                                    userInitiatedScroll = false
+                                    emitProgress(pagerState.currentPage, isScrollSettled = true)
                                 }
                             }
                     }
@@ -995,12 +1033,9 @@ fun CustomPdfReader(
                     snapshotFlow { pagerState.currentPage }
                         .distinctUntilChanged()
                         .collect { currentPage ->
-                            if (currentPage != activePageIndex && System.currentTimeMillis() > programmaticJumpUntilMs) {
-                                latestOnUserManualPageChange()
-                            }
                             zoomScale = 1f
                             panOffset = Offset.Zero
-                            emitProgress(currentPage)
+                            emitProgress(currentPage, isScrollSettled = !userInitiatedScroll)
                         }
                 }
 
