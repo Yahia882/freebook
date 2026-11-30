@@ -8,15 +8,25 @@ import com.example.freebook.model.AudiobookMappingResolver
 import com.example.freebook.model.AudiobookTrack
 import com.example.freebook.ui.reader.AudiobookListRow
 import com.example.freebook.ui.reader.AudiobookNormalSection
+import com.example.freebook.ui.reader.VisibleTocRowBounds
 import com.example.freebook.ui.reader.buildAudiobookListRows
 import com.example.freebook.ui.reader.buildAudiobookNormalSections
+import com.example.freebook.ui.reader.chapterIndexForPage1
+import com.example.freebook.ui.reader.charOffsetToEndPage1
+import com.example.freebook.ui.reader.charOffsetToStartPage1
+import com.example.freebook.ui.reader.computeLinkWarnings
 import com.example.freebook.ui.reader.extractReorderedEntries
+import com.example.freebook.ui.reader.findNearestEndIndexForY
+import com.example.freebook.ui.reader.findNearestStartIndexForY
 import com.example.freebook.ui.reader.formatChapterDisplayTitle
 import com.example.freebook.ui.reader.formatChapterTimestamp
 import com.example.freebook.ui.reader.formatCompactDuration
 import com.example.freebook.ui.reader.initialRangeForMapping
 import com.example.freebook.ui.reader.moveRowInReorderList
+import com.example.freebook.ui.reader.page1ToEndChar
+import com.example.freebook.ui.reader.page1ToStartChar
 import com.example.freebook.ui.reader.resolveChapterRange
+import com.example.freebook.ui.reader.sanitizeEndOnlyDigitsInput
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -214,5 +224,146 @@ class AudiobookManagerLogicUnitTest {
         val standaloneSection = sections[1] as AudiobookNormalSection.StandaloneTrack
         assertEquals("track_t3", standaloneSection.stableKey)
         assertEquals("t3", standaloneSection.track.id)
+    }
+
+    @Test
+    fun linkWarnings_onlyAppearForOverrideOrActualRangeOverlaps() {
+        val part1 = AudiobookGroup(id = "cat1", bookId = "b1", title = "Part 1", orderIndex = 0, isCategory = true)
+        val part2 = AudiobookGroup(id = "cat2", bookId = "b1", title = "Part 2", orderIndex = 1, isCategory = true)
+        val t1 = AudiobookTrack(id = "t1", bookId = "b1", groupId = "cat1", sourceUri = "u1", title = "Track 01")
+        val t2 = AudiobookTrack(id = "t2", bookId = "b1", groupId = "cat1", sourceUri = "u2", title = "Track 02")
+        val t3 = AudiobookTrack(id = "t3", bookId = "b1", groupId = "cat2", sourceUri = "u3", title = "Track 03")
+
+        val t1Map = AudiobookChapterMapping(
+            id = "m_t1", bookId = "b1", groupId = "cat1", trackId = "t1",
+            bookChapterTitle = "Chapter 1",
+            bookStartPageIndex = 0, bookEndPageIndex = 9,
+            bookStartCharOffset = 0, bookEndCharOffset = 5000
+        )
+        val t3Map = AudiobookChapterMapping(
+            id = "m_t3", bookId = "b1", groupId = "cat2", trackId = "t3",
+            bookChapterTitle = "Chapter 2",
+            bookStartPageIndex = 10, bookEndPageIndex = 19,
+            bookStartCharOffset = 5000, bookEndCharOffset = 10000
+        )
+
+        // Adjacent EPUB chapter (5000..10000 vs 0..5000) and PDF pages (10..19 vs 0..9) -> NO warning
+        assertTrue(
+            computeLinkWarnings(
+                targetGroupId = "cat1", targetTrackId = "t2", isCategoryTarget = false,
+                parentOverrideCategoryTitle = null, isPdfBook = false,
+                selectedStartPage = 0, selectedEndPage = 0,
+                selectedStartChar = 10000, selectedEndChar = 15000,
+                allMappings = listOf(t1Map, t3Map), groups = listOf(part1, part2), tracks = listOf(t1, t2, t3)
+            ).isEmpty()
+        )
+        assertTrue(
+            computeLinkWarnings(
+                targetGroupId = "cat1", targetTrackId = "t2", isCategoryTarget = false,
+                parentOverrideCategoryTitle = null, isPdfBook = true,
+                selectedStartPage = 20, selectedEndPage = 29,
+                selectedStartChar = 0, selectedEndChar = 0,
+                allMappings = listOf(t1Map, t3Map), groups = listOf(part1, part2), tracks = listOf(t1, t2, t3)
+            ).isEmpty()
+        )
+
+        // Case 1: Linking a category that contains a linked individual track -> override warning
+        val catOverrideWarnings = computeLinkWarnings(
+            targetGroupId = "cat1", targetTrackId = "", isCategoryTarget = true,
+            parentOverrideCategoryTitle = null, isPdfBook = true,
+            selectedStartPage = 0, selectedEndPage = 9,
+            selectedStartChar = 0, selectedEndChar = 0,
+            allMappings = listOf(t1Map, t3Map), groups = listOf(part1, part2), tracks = listOf(t1, t2, t3)
+        )
+        assertEquals(1, catOverrideWarnings.size)
+        assertTrue(catOverrideWarnings.first().contains("Overrides individual link"))
+
+        // Case 2: Linking a category with NO linked child tracks and NO range overlap -> ZERO warnings
+        val cleanCatWarnings = computeLinkWarnings(
+            targetGroupId = "cat1", targetTrackId = "", isCategoryTarget = true,
+            parentOverrideCategoryTitle = null, isPdfBook = true,
+            selectedStartPage = 0, selectedEndPage = 9,
+            selectedStartChar = 0, selectedEndChar = 0,
+            allMappings = listOf(t3Map), groups = listOf(part1, part2), tracks = listOf(t1, t2, t3)
+        )
+        assertTrue(cleanCatWarnings.isEmpty())
+
+        // Case 3: Linking a track inside an already-linked category -> parent override warning
+        val cat1Map = AudiobookChapterMapping(
+            id = "m_cat1", bookId = "b1", groupId = "cat1", trackId = "",
+            bookChapterTitle = "Chapters 1 – 2",
+            bookStartPageIndex = 0, bookEndPageIndex = 9,
+            bookStartCharOffset = 0, bookEndCharOffset = 5000
+        )
+        val childInsideLinkedCat = computeLinkWarnings(
+            targetGroupId = "cat1", targetTrackId = "t1", isCategoryTarget = false,
+            parentOverrideCategoryTitle = "Part 1", isPdfBook = true,
+            selectedStartPage = 0, selectedEndPage = 4,
+            selectedStartChar = 0, selectedEndChar = 0,
+            allMappings = listOf(cat1Map), groups = listOf(part1, part2), tracks = listOf(t1, t2, t3)
+        )
+        assertEquals(1, childInsideLinkedCat.size)
+        assertTrue(childInsideLinkedCat.first().contains("Category Part 1 currently overrides"))
+
+        // Case 4: Live overlap with another track -> overlap warning
+        val overlapWarnings = computeLinkWarnings(
+            targetGroupId = "cat1", targetTrackId = "t2", isCategoryTarget = false,
+            parentOverrideCategoryTitle = null, isPdfBook = true,
+            selectedStartPage = 8, selectedEndPage = 12,
+            selectedStartChar = 0, selectedEndChar = 0,
+            allMappings = listOf(t1Map, t3Map), groups = listOf(part1, part2), tracks = listOf(t1, t2, t3)
+        )
+        assertEquals(1, overlapWarnings.size)
+        assertTrue(overlapWarnings.first().contains("Overlaps with"))
+    }
+
+    @Test
+    fun pageAndCharConversions_roundTripCleanlyBetweenHandlesAndTypedPages() {
+        val chapters = listOf(
+            SyncChapter("c1", "Ch 1", 0, 0, 4, 0, 5000),
+            SyncChapter("c2", "Ch 2", 0, 5, 11, 5000, 12000),
+            SyncChapter("c3", "Ch 3", 0, 12, 19, 12000, 20000)
+        )
+        assertEquals(1, charOffsetToStartPage1(0, totalChars = 20_000, totalPages = 20))
+        assertEquals(5, charOffsetToEndPage1(5000, totalChars = 20_000, totalPages = 20))
+        assertEquals(6, charOffsetToStartPage1(5000, totalChars = 20_000, totalPages = 20))
+        assertEquals(12, charOffsetToEndPage1(12000, totalChars = 20_000, totalPages = 20))
+
+        assertEquals(5000, page1ToStartChar(6, totalChars = 20_000, totalPages = 20))
+        assertEquals(12000, page1ToEndChar(12, totalChars = 20_000, totalPages = 20))
+
+        // Typing page 7 in PDF or EPUB maps directly to Ch 2 (index 1)
+        assertEquals(1, chapterIndexForPage1(chapters, page1 = 7, isPdfBook = true, totalChars = 20_000, totalPages = 20))
+        assertEquals(1, chapterIndexForPage1(chapters, page1 = 7, isPdfBook = false, totalChars = 20_000, totalPages = 20))
+    }
+
+    @Test
+    fun nearestTitleAttachment_picksClosestBoundaryWithinValidRange() {
+        val rows = listOf(
+            VisibleTocRowBounds(index = 0, topPx = 0f, bottomPx = 50f),
+            VisibleTocRowBounds(index = 1, topPx = 50f, bottomPx = 100f),
+            VisibleTocRowBounds(index = 2, topPx = 100f, bottomPx = 150f),
+            VisibleTocRowBounds(index = 3, topPx = 150f, bottomPx = 200f)
+        )
+
+        // Start handle attaches to nearest row top edge (clamped <= endIdx)
+        assertEquals(1, findNearestStartIndexForY(rows, dragY = 62f, maxIndex = 3, fallbackIndex = 0))
+        assertEquals(2, findNearestStartIndexForY(rows, dragY = 88f, maxIndex = 3, fallbackIndex = 0))
+        assertEquals(2, findNearestStartIndexForY(rows, dragY = 180f, maxIndex = 2, fallbackIndex = 0))
+
+        // End handle attaches to nearest row bottom edge (clamped >= startIdx)
+        assertEquals(1, findNearestEndIndexForY(rows, dragY = 112f, minIndex = 1, lastIndex = 3, fallbackIndex = 3))
+        assertEquals(2, findNearestEndIndexForY(rows, dragY = 138f, minIndex = 1, lastIndex = 3, fallbackIndex = 3))
+        assertEquals(2, findNearestEndIndexForY(rows, dragY = 20f, minIndex = 2, lastIndex = 3, fallbackIndex = 3))
+    }
+
+    @Test
+    fun endOnlyDigitsSanitizer_onlyAppendsAndBackspacesFromEnd() {
+        assertEquals("18", sanitizeEndOnlyDigitsInput(previous = "185", incoming = "18", maxDigits = 3))
+        assertEquals("18", sanitizeEndOnlyDigitsInput(previous = "185", incoming = "85", maxDigits = 3))
+        assertEquals("185", sanitizeEndOnlyDigitsInput(previous = "18", incoming = "185", maxDigits = 3))
+        assertEquals("185", sanitizeEndOnlyDigitsInput(previous = "18", incoming = "518", maxDigits = 3))
+        assertEquals("185", sanitizeEndOnlyDigitsInput(previous = "185", incoming = "1859", maxDigits = 3))
+        assertEquals("", sanitizeEndOnlyDigitsInput(previous = "1", incoming = "", maxDigits = 3))
     }
 }

@@ -4,8 +4,11 @@ import com.example.freebook.audio.playback.ReorderedAudioEntry
 import com.example.freebook.audio.sync.SyncChapter
 import com.example.freebook.model.AudiobookChapterMapping
 import com.example.freebook.model.AudiobookGroup
+import com.example.freebook.model.AudiobookMappingResolver
 import com.example.freebook.model.AudiobookTrack
 import java.util.Locale
+import kotlin.math.abs
+import kotlin.math.roundToInt
 
 internal sealed interface AudiobookListRow {
     val stableKey: String
@@ -559,4 +562,286 @@ internal fun resolveChapterRange(
         endCharOffset = endChar,
         sectionCount = e - s + 1
     )
+}
+
+internal fun charOffsetToStartPage1(
+    charOffset: Int,
+    totalChars: Int,
+    totalPages: Int
+): Int {
+    val safePages = totalPages.coerceAtLeast(1)
+    if (safePages == 1) return 1
+    val safeChars = totalChars.coerceAtLeast(1)
+    val clampedChar = charOffset.coerceIn(0, safeChars - 1)
+    return (((clampedChar.toDouble() / safeChars.toDouble()) * safePages).toInt()
+        .coerceIn(0, safePages - 1)) + 1
+}
+
+internal fun charOffsetToEndPage1(
+    endCharOffset: Int,
+    totalChars: Int,
+    totalPages: Int
+): Int {
+    val safePages = totalPages.coerceAtLeast(1)
+    if (safePages == 1) return 1
+    val safeChars = totalChars.coerceAtLeast(1)
+    val lastInclusiveChar = (endCharOffset - 1).coerceIn(0, safeChars - 1)
+    return (((lastInclusiveChar.toDouble() / safeChars.toDouble()) * safePages).toInt()
+        .coerceIn(0, safePages - 1)) + 1
+}
+
+internal fun page1ToStartChar(
+    page1: Int,
+    totalChars: Int,
+    totalPages: Int
+): Int {
+    val safePages = totalPages.coerceAtLeast(1)
+    val safeChars = totalChars.coerceAtLeast(1)
+    val clamped = page1.coerceIn(1, safePages)
+    if (safePages == 1 || clamped == 1) return 0
+    return (((clamped - 1).toDouble() / safePages.toDouble()) * safeChars)
+        .roundToInt()
+        .coerceIn(0, safeChars - 1)
+}
+
+internal fun page1ToEndChar(
+    page1: Int,
+    totalChars: Int,
+    totalPages: Int
+): Int {
+    val safePages = totalPages.coerceAtLeast(1)
+    val safeChars = totalChars.coerceAtLeast(1)
+    val clamped = page1.coerceIn(1, safePages)
+    if (safePages == 1 || clamped == safePages) return safeChars
+    return ((clamped.toDouble() / safePages.toDouble()) * safeChars)
+        .roundToInt()
+        .coerceIn(1, safeChars)
+}
+
+internal fun chapterStartPage1(
+    chapter: SyncChapter,
+    isPdfBook: Boolean,
+    totalChars: Int,
+    totalPages: Int
+): Int {
+    val safePages = totalPages.coerceAtLeast(1)
+    return if (isPdfBook) {
+        (chapter.startPageIndex + 1).coerceIn(1, safePages)
+    } else {
+        charOffsetToStartPage1(chapter.startCharOffset, totalChars, safePages)
+    }
+}
+
+internal fun chapterEndPage1(
+    chapter: SyncChapter,
+    isPdfBook: Boolean,
+    totalChars: Int,
+    totalPages: Int
+): Int {
+    val safePages = totalPages.coerceAtLeast(1)
+    val startP = chapterStartPage1(chapter, isPdfBook, totalChars, safePages)
+    return if (isPdfBook) {
+        (chapter.endPageIndex + 1).coerceIn(startP, safePages)
+    } else {
+        charOffsetToEndPage1(chapter.endCharOffset, totalChars, safePages).coerceIn(startP, safePages)
+    }
+}
+
+internal fun chapterIndexForPage1(
+    chapters: List<SyncChapter>,
+    page1: Int,
+    isPdfBook: Boolean,
+    totalChars: Int,
+    totalPages: Int,
+    isEndBoundary: Boolean = false
+): Int {
+    if (chapters.isEmpty()) return 0
+    val safePages = totalPages.coerceAtLeast(1)
+    val clampedPage = page1.coerceIn(1, safePages)
+    return if (isPdfBook) {
+        val targetPage0 = clampedPage - 1
+        chapters.indexOfLast { it.startPageIndex <= targetPage0 }
+            .coerceIn(0, chapters.lastIndex)
+    } else {
+        val targetChar = if (isEndBoundary) {
+            (page1ToEndChar(clampedPage, totalChars, safePages) - 1).coerceAtLeast(0)
+        } else {
+            page1ToStartChar(clampedPage, totalChars, safePages)
+        }
+        chapters.indexOfLast { it.startCharOffset <= targetChar }
+            .coerceIn(0, chapters.lastIndex)
+    }
+}
+
+/**
+ * Computes conditional warning messages for the "Link to Book" sheet.
+ * Returns an empty list whenever none of the 3 warning conditions apply:
+ * 1. Linking an individual file inside an already-linked Category.
+ * 2. Linking a Category that overrides one or more already-linked individual files inside it.
+ * 3. Selected page/character range overlaps with another active linked file or Category.
+ */
+internal fun computeLinkWarnings(
+    targetGroupId: String,
+    targetTrackId: String,
+    isCategoryTarget: Boolean,
+    parentOverrideCategoryTitle: String?,
+    isPdfBook: Boolean,
+    selectedStartPage: Int,
+    selectedEndPage: Int,
+    selectedStartChar: Int,
+    selectedEndChar: Int,
+    allMappings: List<AudiobookChapterMapping>,
+    groups: List<AudiobookGroup>,
+    tracks: List<AudiobookTrack>
+): List<String> {
+    val warnings = mutableListOf<String>()
+
+    val groupsById = groups.associateBy { it.id }
+    val tracksById = tracks.associateBy { it.id }
+
+    // 1. Linking an individual file whose parent Category is already linked
+    if (!isCategoryTarget && parentOverrideCategoryTitle != null) {
+        warnings.add("Category $parentOverrideCategoryTitle currently overrides this file until unlinked")
+    }
+
+    // 2. Linking a Category that contains individually linked tracks inside it
+    if (isCategoryTarget) {
+        val overriddenChildren = allMappings.filter { it.isTrackLevel && it.groupId == targetGroupId }
+        if (overriddenChildren.size == 1) {
+            val childTitle = tracksById[overriddenChildren.first().trackId]?.title?.ifBlank { "1 file" } ?: "1 file"
+            warnings.add("Overrides individual link on \"$childTitle\" inside this category")
+        } else if (overriddenChildren.size > 1) {
+            warnings.add("Overrides individual links on ${overriddenChildren.size} files inside this category")
+        }
+    }
+
+    // 3. Live overlap check against other active links (excluding self and parent/child relationships handled above)
+    val otherActive = AudiobookMappingResolver.activeMappings(allMappings).filter { other ->
+        if (isCategoryTarget) {
+            other.groupId != targetGroupId
+        } else {
+            val isSameTrack = other.isTrackLevel && other.trackId == targetTrackId
+            val isOwnParentOrWrapperGroup = other.isCategoryLevel && other.groupId == targetGroupId
+            !isSameTrack && !isOwnParentOrWrapperGroup
+        }
+    }
+
+    val selStartP = selectedStartPage.coerceAtLeast(0)
+    val selEndP = selectedEndPage.coerceAtLeast(selStartP)
+    val selStartC = selectedStartChar.coerceAtLeast(0)
+    val selEndC = selectedEndChar.coerceAtLeast(selStartC + 1)
+
+    val overlappingOwners = otherActive.mapNotNull { other ->
+        val overlaps = if (isPdfBook) {
+            val oStart = other.bookStartPageIndex.coerceAtLeast(0)
+            val oEnd = other.bookEndPageIndex.coerceAtLeast(oStart)
+            selStartP <= oEnd && oStart <= selEndP
+        } else {
+            val oStart = other.bookStartCharOffset.coerceAtLeast(0)
+            val oEnd = other.bookEndCharOffset.coerceAtLeast(oStart + 1)
+            selStartC < oEnd && oStart < selEndC
+        }
+        if (!overlaps) {
+            null
+        } else {
+            if (other.isTrackLevel) {
+                tracksById[other.trackId]?.title?.ifBlank { "another track" } ?: "another track"
+            } else {
+                groupsById[other.groupId]?.title?.ifBlank { "another category" } ?: "another category"
+            }
+        }
+    }.distinct()
+
+    if (overlappingOwners.size == 1) {
+        warnings.add("Overlaps with \"${overlappingOwners.first()}\"")
+    } else if (overlappingOwners.size > 1) {
+        warnings.add("Overlaps with \"${overlappingOwners.first()}\" and ${overlappingOwners.size - 1} more")
+    }
+
+    return warnings
+}
+
+internal data class VisibleTocRowBounds(
+    val index: Int,
+    val topPx: Float,
+    val bottomPx: Float
+)
+
+/**
+ * Finds the visible TOC row whose top boundary is nearest to [dragY], constrained to `0..maxIndex`.
+ */
+internal fun findNearestStartIndexForY(
+    visibleRows: List<VisibleTocRowBounds>,
+    dragY: Float,
+    maxIndex: Int,
+    fallbackIndex: Int
+): Int {
+    val safeMax = maxIndex.coerceAtLeast(0)
+    val candidates = visibleRows.filter { it.index in 0..safeMax }
+    if (candidates.isEmpty()) return fallbackIndex.coerceIn(0, safeMax)
+    return candidates.minBy { abs(it.topPx - dragY) }.index
+}
+
+/**
+ * Finds the visible TOC row whose bottom boundary is nearest to [dragY], constrained to `minIndex..lastIndex`.
+ */
+internal fun findNearestEndIndexForY(
+    visibleRows: List<VisibleTocRowBounds>,
+    dragY: Float,
+    minIndex: Int,
+    lastIndex: Int,
+    fallbackIndex: Int
+): Int {
+    val safeLast = lastIndex.coerceAtLeast(minIndex)
+    val candidates = visibleRows.filter { it.index in minIndex..safeLast }
+    if (candidates.isEmpty()) return fallbackIndex.coerceIn(minIndex, safeLast)
+    return candidates.minBy { abs(it.bottomPx - dragY) }.index
+}
+
+/**
+ * Enforces strict end-of-number editing for manual page input:
+ * - Only ASCII digits are accepted.
+ * - Deletions always remove characters strictly from the end (backspace order).
+ * - Insertions always append strictly to the end, capped to [maxDigits].
+ */
+internal fun sanitizeEndOnlyDigitsInput(
+    previous: String,
+    incoming: String,
+    maxDigits: Int
+): String {
+    val safeMax = maxDigits.coerceAtLeast(1)
+    val prevDigits = previous.filter(Char::isDigit).take(safeMax)
+    val incomingDigits = incoming.filter(Char::isDigit)
+    return when {
+        incomingDigits.isEmpty() -> ""
+        incomingDigits.length < prevDigits.length -> {
+            val removeCount = prevDigits.length - incomingDigits.length
+            prevDigits.dropLast(removeCount.coerceAtMost(prevDigits.length))
+        }
+        incomingDigits.length > prevDigits.length -> {
+            val added = when {
+                incomingDigits.startsWith(prevDigits) -> incomingDigits.removePrefix(prevDigits)
+                incomingDigits.endsWith(prevDigits) -> incomingDigits.removeSuffix(prevDigits)
+                else -> {
+                    var prefixLen = 0
+                    while (prefixLen < prevDigits.length &&
+                        prefixLen < incomingDigits.length &&
+                        prevDigits[prefixLen] == incomingDigits[prefixLen]
+                    ) {
+                        prefixLen++
+                    }
+                    var suffixLen = 0
+                    while (suffixLen < prevDigits.length - prefixLen &&
+                        suffixLen < incomingDigits.length - prefixLen &&
+                        prevDigits[prevDigits.length - 1 - suffixLen] == incomingDigits[incomingDigits.length - 1 - suffixLen]
+                    ) {
+                        suffixLen++
+                    }
+                    incomingDigits.substring(prefixLen, incomingDigits.length - suffixLen)
+                }
+            }
+            (prevDigits + added).take(safeMax)
+        }
+        else -> prevDigits
+    }
 }

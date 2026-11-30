@@ -2,12 +2,21 @@ package com.example.freebook.ui.reader
 
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.core.Spring
+import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
+import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.expandVertically
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.shrinkVertically
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -16,6 +25,8 @@ import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.gestures.detectVerticalDragGestures
 import androidx.compose.foundation.gestures.scrollBy
+import androidx.compose.foundation.gestures.snapping.rememberSnapFlingBehavior
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -26,7 +37,7 @@ import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -38,7 +49,11 @@ import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.text.selection.LocalTextSelectionColors
+import androidx.compose.foundation.text.selection.TextSelectionColors
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
@@ -56,7 +71,9 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableFloatStateOf
@@ -66,18 +83,36 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.clipToBounds
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.focus.onFocusChanged
+import androidx.compose.ui.geometry.CornerRadius
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.RoundRect
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.graphics.drawscope.clipPath
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.platform.LocalSoftwareKeyboardController
+import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -104,7 +139,6 @@ import com.example.freebook.ui.theme.LocalBookFreePalette
 import kotlinx.coroutines.launch
 import java.util.Locale
 import kotlin.math.abs
-import kotlin.math.roundToInt
 
 private val BookFreePalette.audioAccent: Color
     get() = if (isDark) Color(0xFF38BDF8) else Color(0xFF0284C7)
@@ -1560,7 +1594,7 @@ fun AudiobookManagerSheet(
     }
 
     // =========================================================================
-    // SECONDARY SHEET: Range-Handle Book Content Mapper (Start & End handles)
+    // SECONDARY SHEET: Minimalist "Link to Book" Range & Page Sheet (Stitch design)
     // =========================================================================
     mappingTarget?.let { target ->
         val existingMapping = when (target) {
@@ -1575,12 +1609,17 @@ fun AudiobookManagerSheet(
         }
         AudiobookRangeMapSheet(
             targetTitle = target.displayTitle,
+            targetGroupId = target.groupId,
+            targetTrackId = target.trackId,
             isCategoryTarget = target is MappingSheetTarget.CategoryTarget,
             parentOverrideCategoryTitle = parentOverrideCategoryTitle,
             existingMapping = existingMapping,
+            allMappings = audiobookState.mappings,
+            allGroups = audiobookState.groups,
+            allTracks = audiobookState.tracks,
             bookChapters = bookChapters,
             isPdfBook = isPdfBook,
-            totalPdfPages = totalPdfPages,
+            totalBookPages = totalPdfPages,
             currentBookPageIndex = currentBookPageIndex,
             currentBookCharOffset = currentBookCharOffset,
             onSave = { title, startP, endP, startC, endC ->
@@ -1916,7 +1955,7 @@ private fun CleanChapterTrackRow(
                     DropdownMenuItem(
                         text = {
                             Text(
-                                text = if (hasOwnMapping) "Edit Mapping" else "Map to Content",
+                                text = "Link to Book",
                                 fontSize = 14.sp,
                                 color = palette.textPrimary
                             )
@@ -2145,7 +2184,7 @@ private fun CleanCategoryHeaderRow(
                         text = {
                             Column {
                                 Text(
-                                    text = if (hasCategoryMapping) "Edit Category Mapping" else "Map Category to Content",
+                                    text = "Link to Book",
                                     fontSize = 14.sp,
                                     color = palette.textPrimary
                                 )
@@ -2432,27 +2471,39 @@ private fun WordHighlightingPackSheet(
     }
 }
 
-private enum class RangeHandleFocus {
-    AUTO,
+private enum class PagePickerEndpoint {
     START,
     END
 }
 
 /**
- * Interactive Table-of-Contents Range Mapper Sheet with draggable Start & End handles.
- * Allows mapping a single audio file or a Category across one or multiple contiguous book chapters
- * (e.g., "Chapters 1 – 4"), with manual page-range fallback for PDFs or TOC-less books.
+ * Minimalist "Link to Book" Bottom Sheet modeled on the Stitch `second toc` design:
+ * - Fixed near-full height (~92%) with unified header ("Link to Book" + target name), conditional red
+ *   "Unlink" pill (only when already linked), and top-right "Save" action.
+ * - Conditional amber warning banner displayed ONLY when an overlap, category-override-of-children,
+ *   or parent-category-override warning applies (hidden completely otherwise).
+ * - Smooth continuously-animated glassmorphic sky-blue selection overlay & draggable pill handles
+ *   that spring-attach to the nearest TOC title on release and smoothly auto-scroll the TOC when
+ *   held near the top or bottom edges.
+ * - Touch-prioritized bottom rounded page-range pill (`startPage → endPage`) with full-width
+ *   invisible hit regions (left-to-arrow and arrow-to-right) opening a dual-card Picker Wheel +
+ *   strict end-only Manual Number Input (no text selection handles).
  */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun AudiobookRangeMapSheet(
     targetTitle: String,
+    targetGroupId: String,
+    targetTrackId: String,
     isCategoryTarget: Boolean,
     parentOverrideCategoryTitle: String?,
     existingMapping: AudiobookChapterMapping?,
+    allMappings: List<AudiobookChapterMapping>,
+    allGroups: List<AudiobookGroup>,
+    allTracks: List<AudiobookTrack>,
     bookChapters: List<SyncChapter>,
     isPdfBook: Boolean,
-    totalPdfPages: Int,
+    totalBookPages: Int,
     currentBookPageIndex: Int,
     currentBookCharOffset: Int,
     onSave: (title: String, startPage: Int, endPage: Int, startChar: Int, endChar: Int) -> Unit,
@@ -2463,10 +2514,15 @@ private fun AudiobookRangeMapSheet(
     val palette = LocalBookFreePalette.current
     val haptic = LocalHapticFeedback.current
     val density = LocalDensity.current
+    val focusManager = LocalFocusManager.current
+    val keyboardController = LocalSoftwareKeyboardController.current
     val coroutineScope = rememberCoroutineScope()
 
     val hasToc = bookChapters.isNotEmpty()
-    var useManualPages by remember(hasToc, isPdfBook) { mutableStateOf(!hasToc && isPdfBook) }
+    val safeTotalPages = totalBookPages.coerceAtLeast(1)
+    val totalBookChars = remember(bookChapters) {
+        bookChapters.maxOfOrNull { it.endCharOffset }?.coerceAtLeast(1) ?: 1
+    }
 
     val initialPair = remember(bookChapters, existingMapping, isPdfBook, currentBookPageIndex, currentBookCharOffset) {
         initialRangeForMapping(
@@ -2479,41 +2535,373 @@ private fun AudiobookRangeMapSheet(
     }
     var startIdx by remember(initialPair) { mutableIntStateOf(initialPair.first) }
     var endIdx by remember(initialPair) { mutableIntStateOf(initialPair.second) }
-    var handleFocus by remember { mutableStateOf(RangeHandleFocus.AUTO) }
-    var isDraggingHandle by remember { mutableStateOf(false) }
 
-    var startPageText by remember(existingMapping, currentBookPageIndex) {
-        mutableStateOf(((existingMapping?.bookStartPageIndex ?: currentBookPageIndex) + 1).toString())
+    // Continuous drag state + spring snap offsets for buttery-smooth selection box & handles
+    var isDraggingStart by remember { mutableStateOf(false) }
+    var isDraggingEnd by remember { mutableStateOf(false) }
+    var liveDragTopY by remember { mutableStateOf<Float?>(null) }
+    var liveDragBottomY by remember { mutableStateOf<Float?>(null) }
+    val topSnapOffset = remember { Animatable(0f) }
+    val bottomSnapOffset = remember { Animatable(0f) }
+    val isDraggingHandle = isDraggingStart || isDraggingEnd
+
+    val initialPages = remember(
+        bookChapters,
+        existingMapping,
+        isPdfBook,
+        safeTotalPages,
+        totalBookChars,
+        currentBookPageIndex,
+        initialPair
+    ) {
+        if (existingMapping != null) {
+            if (isPdfBook) {
+                val sp = (existingMapping.bookStartPageIndex + 1).coerceIn(1, safeTotalPages)
+                val ep = (existingMapping.bookEndPageIndex + 1).coerceIn(sp, safeTotalPages)
+                sp to ep
+            } else {
+                val sp = charOffsetToStartPage1(existingMapping.bookStartCharOffset, totalBookChars, safeTotalPages)
+                val ep = charOffsetToEndPage1(
+                    existingMapping.bookEndCharOffset.coerceAtLeast(existingMapping.bookStartCharOffset + 1),
+                    totalBookChars,
+                    safeTotalPages
+                ).coerceIn(sp, safeTotalPages)
+                sp to ep
+            }
+        } else if (hasToc) {
+            val sp = chapterStartPage1(bookChapters[initialPair.first], isPdfBook, totalBookChars, safeTotalPages)
+            val ep = chapterEndPage1(bookChapters[initialPair.second], isPdfBook, totalBookChars, safeTotalPages)
+                .coerceIn(sp, safeTotalPages)
+            sp to ep
+        } else {
+            val sp = (currentBookPageIndex + 1).coerceIn(1, safeTotalPages)
+            val ep = (sp + 10).coerceIn(sp, safeTotalPages)
+            sp to ep
+        }
     }
-    var endPageText by remember(existingMapping, currentBookPageIndex, totalPdfPages) {
-        mutableStateOf(
-            ((existingMapping?.bookEndPageIndex
-                ?: (currentBookPageIndex + 10).coerceAtMost((totalPdfPages - 1).coerceAtLeast(0))) + 1).toString()
-        )
+
+    val initialManualOverride = remember(existingMapping, hasToc, bookChapters, initialPair, isPdfBook) {
+        if (existingMapping == null || !hasToc) {
+            !hasToc
+        } else if (isPdfBook) {
+            val resolved = resolveChapterRange(bookChapters, initialPair.first, initialPair.second)
+            existingMapping.bookStartPageIndex != resolved.startPageIndex ||
+                existingMapping.bookEndPageIndex != resolved.endPageIndex
+        } else {
+            val resolved = resolveChapterRange(bookChapters, initialPair.first, initialPair.second)
+            abs(existingMapping.bookStartCharOffset - resolved.startCharOffset) > 12 ||
+                abs(existingMapping.bookEndCharOffset - resolved.endCharOffset) > 12
+        }
     }
+
+    var startPageNum by remember(initialPages) { mutableIntStateOf(initialPages.first) }
+    var endPageNum by remember(initialPages) { mutableIntStateOf(initialPages.second) }
+    var usePreciseTypedPages by remember(initialManualOverride) { mutableStateOf(initialManualOverride) }
+    var activePickerEndpoint by remember { mutableStateOf<PagePickerEndpoint?>(null) }
 
     val latestIsDraggingHandle by rememberUpdatedState(isDraggingHandle)
+    val latestActivePicker by rememberUpdatedState(activePickerEndpoint)
     val sheetState = rememberModalBottomSheetState(
         skipPartiallyExpanded = true,
         confirmValueChange = { target ->
-            if (latestIsDraggingHandle && target == SheetValue.Hidden) false else true
+            if ((latestIsDraggingHandle || latestActivePicker != null) && target == SheetValue.Hidden) {
+                false
+            } else {
+                true
+            }
         }
     )
 
     val listState = rememberLazyListState(
         initialFirstVisibleItemIndex = (initialPair.first - 1).coerceAtLeast(0)
     )
-    val defaultStepPx = with(density) { 48.dp.toPx() }
 
-    val resolvedRange = remember(bookChapters, startIdx, endIdx) {
-        if (bookChapters.isNotEmpty()) resolveChapterRange(bookChapters, startIdx, endIdx) else null
+    val listContentTopPadPx = with(density) { 14.dp.toPx() }
+    val handleTouchHeightPx = with(density) { 36.dp.toPx() }
+    val bottomOverlayReservePx = with(density) { 74.dp.toPx() }
+    val minRowPx = with(density) { 38.dp.toPx() }
+    val autoScrollZonePx = with(density) { 68.dp.toPx() }
+    val maxAutoScrollSpeedPxPerSec = with(density) { 540.dp.toPx() }
+
+    val resolvedChapterRange = remember(bookChapters, startIdx, endIdx) {
+        if (hasToc) resolveChapterRange(bookChapters, startIdx, endIdx) else null
     }
-    val totalBookChars = remember(bookChapters) {
-        bookChapters.maxOfOrNull { it.endCharOffset }?.coerceAtLeast(1) ?: 1
+
+    fun buildVisibleRowBounds(): List<VisibleTocRowBounds> {
+        return listState.layoutInfo.visibleItemsInfo.map { info ->
+            VisibleTocRowBounds(
+                index = info.index,
+                topPx = listContentTopPadPx + info.offset,
+                bottomPx = listContentTopPadPx + info.offset + info.size
+            )
+        }
+    }
+
+    fun syncPageNumsFromTocRange(newStartIdx: Int, newEndIdx: Int) {
+        if (!hasToc) return
+        val s = newStartIdx.coerceIn(0, bookChapters.lastIndex)
+        val e = newEndIdx.coerceIn(s, bookChapters.lastIndex)
+        val sp = chapterStartPage1(bookChapters[s], isPdfBook, totalBookChars, safeTotalPages)
+        val ep = chapterEndPage1(bookChapters[e], isPdfBook, totalBookChars, safeTotalPages)
+            .coerceIn(sp, safeTotalPages)
+        startPageNum = sp
+        endPageNum = ep
+        usePreciseTypedPages = false
+    }
+
+    fun applyPrecisePageSelection(endpoint: PagePickerEndpoint, page1: Int) {
+        val clamped = page1.coerceIn(1, safeTotalPages)
+        when (endpoint) {
+            PagePickerEndpoint.START -> {
+                val safeStart = clamped.coerceAtMost(endPageNum)
+                startPageNum = safeStart
+                usePreciseTypedPages = true
+                if (hasToc) {
+                    val mappedIdx = chapterIndexForPage1(
+                        chapters = bookChapters,
+                        page1 = safeStart,
+                        isPdfBook = isPdfBook,
+                        totalChars = totalBookChars,
+                        totalPages = safeTotalPages,
+                        isEndBoundary = false
+                    ).coerceIn(0, endIdx)
+                    if (mappedIdx != startIdx) {
+                        val visible = buildVisibleRowBounds()
+                        val oldTop = visible.firstOrNull { it.index == startIdx }?.topPx
+                        val newTop = visible.firstOrNull { it.index == mappedIdx }?.topPx
+                        startIdx = mappedIdx
+                        if (oldTop != null && newTop != null) {
+                            coroutineScope.launch {
+                                topSnapOffset.snapTo(oldTop - newTop)
+                                topSnapOffset.animateTo(
+                                    0f,
+                                    spring(dampingRatio = 0.82f, stiffness = Spring.StiffnessMediumLow)
+                                )
+                            }
+                        }
+                    }
+                    coroutineScope.launch {
+                        listState.animateScrollToItem((mappedIdx - 1).coerceAtLeast(0))
+                    }
+                }
+            }
+
+            PagePickerEndpoint.END -> {
+                val safeEnd = clamped.coerceAtLeast(startPageNum)
+                endPageNum = safeEnd
+                usePreciseTypedPages = true
+                if (hasToc) {
+                    val mappedIdx = chapterIndexForPage1(
+                        chapters = bookChapters,
+                        page1 = safeEnd,
+                        isPdfBook = isPdfBook,
+                        totalChars = totalBookChars,
+                        totalPages = safeTotalPages,
+                        isEndBoundary = true
+                    ).coerceIn(startIdx, bookChapters.lastIndex)
+                    if (mappedIdx != endIdx) {
+                        val visible = buildVisibleRowBounds()
+                        val oldBot = visible.firstOrNull { it.index == endIdx }?.bottomPx
+                        val newBot = visible.firstOrNull { it.index == mappedIdx }?.bottomPx
+                        endIdx = mappedIdx
+                        if (oldBot != null && newBot != null) {
+                            coroutineScope.launch {
+                                bottomSnapOffset.snapTo(oldBot - newBot)
+                                bottomSnapOffset.animateTo(
+                                    0f,
+                                    spring(dampingRatio = 0.82f, stiffness = Spring.StiffnessMediumLow)
+                                )
+                            }
+                        }
+                    }
+                    coroutineScope.launch {
+                        listState.animateScrollToItem((mappedIdx - 2).coerceAtLeast(0))
+                    }
+                }
+            }
+        }
+    }
+
+    // Continuous 60fps edge auto-scroll whenever a range handle is held near top or bottom of TOC viewport
+    LaunchedEffect(isDraggingStart, isDraggingEnd, hasToc) {
+        if (!hasToc || (!isDraggingStart && !isDraggingEnd)) return@LaunchedEffect
+        var lastFrameNs = 0L
+        while (isDraggingStart || isDraggingEnd) {
+            withFrameNanos { frameNs ->
+                val dtSec = if (lastFrameNs == 0L) 0.016f else ((frameNs - lastFrameNs) / 1_000_000_000f).coerceIn(0.004f, 0.05f)
+                lastFrameNs = frameNs
+
+                val layout = listState.layoutInfo
+                val vpHeight = layout.viewportSize.height.toFloat().coerceAtLeast(1f)
+                val usableBottom = (vpHeight - bottomOverlayReservePx).coerceAtLeast(autoScrollZonePx * 2f)
+                val activeY = if (isDraggingStart) liveDragTopY else liveDragBottomY
+                if (activeY != null) {
+                    val scrollDelta = when {
+                        activeY < autoScrollZonePx -> {
+                            val t = ((autoScrollZonePx - activeY) / autoScrollZonePx).coerceIn(0f, 1f)
+                            -(0.22f + 0.78f * t * t) * maxAutoScrollSpeedPxPerSec * dtSec
+                        }
+                        activeY > usableBottom - autoScrollZonePx -> {
+                            val t = ((activeY - (usableBottom - autoScrollZonePx)) / autoScrollZonePx).coerceIn(0f, 1f)
+                            +(0.22f + 0.78f * t * t) * maxAutoScrollSpeedPxPerSec * dtSec
+                        }
+                        else -> 0f
+                    }
+                    if (scrollDelta != 0f) {
+                        val consumed = listState.dispatchRawDelta(scrollDelta)
+                        if (abs(consumed) > 0.1f) {
+                            val visible = buildVisibleRowBounds()
+                            if (isDraggingStart) {
+                                val nearest = findNearestStartIndexForY(
+                                    visibleRows = visible,
+                                    dragY = activeY,
+                                    maxIndex = endIdx,
+                                    fallbackIndex = startIdx
+                                )
+                                if (nearest != startIdx) {
+                                    startIdx = nearest
+                                    syncPageNumsFromTocRange(nearest, endIdx)
+                                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                }
+                            } else if (isDraggingEnd) {
+                                val nearest = findNearestEndIndexForY(
+                                    visibleRows = visible,
+                                    dragY = activeY,
+                                    minIndex = startIdx,
+                                    lastIndex = bookChapters.lastIndex,
+                                    fallbackIndex = endIdx
+                                )
+                                if (nearest != endIdx) {
+                                    endIdx = nearest
+                                    syncPageNumsFromTocRange(startIdx, nearest)
+                                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    val effectiveStartPage1 = startPageNum.coerceIn(1, safeTotalPages)
+    val effectiveEndPage1 = endPageNum.coerceIn(effectiveStartPage1, safeTotalPages)
+
+    val effectiveStartPage0 = if (usePreciseTypedPages || !hasToc) {
+        (effectiveStartPage1 - 1).coerceIn(0, safeTotalPages - 1)
+    } else {
+        resolvedChapterRange?.startPageIndex ?: (effectiveStartPage1 - 1).coerceIn(0, safeTotalPages - 1)
+    }
+    val effectiveEndPage0 = if (usePreciseTypedPages || !hasToc) {
+        (effectiveEndPage1 - 1).coerceIn(effectiveStartPage0, safeTotalPages - 1)
+    } else {
+        resolvedChapterRange?.endPageIndex ?: (effectiveEndPage1 - 1).coerceIn(effectiveStartPage0, safeTotalPages - 1)
+    }
+    val effectiveStartChar = if (isPdfBook) {
+        0
+    } else if (usePreciseTypedPages || !hasToc) {
+        if (!hasToc && safeTotalPages <= 1) {
+            currentBookCharOffset
+        } else {
+            page1ToStartChar(effectiveStartPage1, totalBookChars, safeTotalPages)
+        }
+    } else {
+        resolvedChapterRange?.startCharOffset ?: 0
+    }
+    val effectiveEndChar = if (isPdfBook) {
+        0
+    } else if (usePreciseTypedPages || !hasToc) {
+        if (!hasToc && safeTotalPages <= 1) {
+            0
+        } else {
+            page1ToEndChar(effectiveEndPage1, totalBookChars, safeTotalPages)
+                .coerceAtLeast(effectiveStartChar + 1)
+        }
+    } else {
+        resolvedChapterRange?.endCharOffset ?: totalBookChars
+    }
+
+    val saveTitle = remember(
+        hasToc,
+        usePreciseTypedPages,
+        resolvedChapterRange,
+        effectiveStartPage1,
+        effectiveEndPage1,
+        isPdfBook
+    ) {
+        when {
+            !hasToc && isPdfBook -> "Pages $effectiveStartPage1–$effectiveEndPage1"
+            !hasToc -> "From current position"
+            usePreciseTypedPages -> {
+                val baseTitle = resolvedChapterRange?.title.orEmpty()
+                if (baseTitle.isNotBlank()) {
+                    "Pages $effectiveStartPage1–$effectiveEndPage1 · $baseTitle"
+                } else {
+                    "Pages $effectiveStartPage1–$effectiveEndPage1"
+                }
+            }
+            else -> resolvedChapterRange?.title ?: "Pages $effectiveStartPage1–$effectiveEndPage1"
+        }
+    }
+
+    val warnings = remember(
+        targetGroupId,
+        targetTrackId,
+        isCategoryTarget,
+        parentOverrideCategoryTitle,
+        isPdfBook,
+        effectiveStartPage0,
+        effectiveEndPage0,
+        effectiveStartChar,
+        effectiveEndChar,
+        allMappings,
+        allGroups,
+        allTracks
+    ) {
+        computeLinkWarnings(
+            targetGroupId = targetGroupId,
+            targetTrackId = targetTrackId,
+            isCategoryTarget = isCategoryTarget,
+            parentOverrideCategoryTitle = parentOverrideCategoryTitle,
+            isPdfBook = isPdfBook,
+            selectedStartPage = effectiveStartPage0,
+            selectedEndPage = effectiveEndPage0,
+            selectedStartChar = effectiveStartChar,
+            selectedEndChar = effectiveEndChar,
+            allMappings = allMappings,
+            groups = allGroups,
+            tracks = allTracks
+        )
+    }
+
+    val skyAccent = Color(0xFF38BDF8)
+    val selectionTint = if (palette.isDark) {
+        Color(0xFF0EA5E9).copy(alpha = 0.11f)
+    } else {
+        Color(0xFF0284C7).copy(alpha = 0.09f)
+    }
+    val bottomPillBg = if (palette.isDark) {
+        Color(0xFF16191F).copy(alpha = 0.96f)
+    } else {
+        Color(0xFFF3F4F6).copy(alpha = 0.98f)
+    }
+    val bottomPillBorder = if (palette.isDark) {
+        Color(0xFF2D3846).copy(alpha = 0.85f)
+    } else {
+        palette.borderSubtle
     }
 
     ModalBottomSheet(
-        onDismissRequest = onDismiss,
+        onDismissRequest = {
+            if (activePickerEndpoint != null) {
+                focusManager.clearFocus()
+                keyboardController?.hide()
+                activePickerEndpoint = null
+            } else {
+                onDismiss()
+            }
+        },
+        modifier = Modifier.fillMaxHeight(0.92f),
         sheetState = sheetState,
         shape = RoundedCornerShape(topStart = 24.dp, topEnd = 24.dp),
         containerColor = palette.chaptersSheetSurface,
@@ -2523,530 +2911,742 @@ private fun AudiobookRangeMapSheet(
     ) {
         Column(
             modifier = Modifier
-                .fillMaxWidth()
+                .fillMaxSize()
                 .navigationBarsPadding()
-                .padding(horizontal = 20.dp)
-                .padding(bottom = 20.dp),
-            verticalArrangement = Arrangement.spacedBy(10.dp)
+                .imePadding()
         ) {
-            // Header
+            // =================================================================
+            // STITCH HEADER: "Link to Book" + target name | [Unlink]  Save
+            // =================================================================
             Row(
-                modifier = Modifier.fillMaxWidth(),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 24.dp)
+                    .padding(top = 2.dp, bottom = 10.dp),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.SpaceBetween
             ) {
-                Column(modifier = Modifier.weight(1f)) {
+                Column(
+                    modifier = Modifier
+                        .weight(1f)
+                        .padding(end = 12.dp)
+                ) {
                     Text(
-                        text = if (isCategoryTarget) "Map Category" else "Map to Content",
-                        fontSize = 19.sp,
-                        fontWeight = FontWeight.SemiBold,
-                        color = palette.textPrimary
+                        text = "Link to Book",
+                        fontSize = 18.sp,
+                        fontWeight = FontWeight.Bold,
+                        letterSpacing = (-0.25).sp,
+                        color = if (palette.isDark) Color.White else palette.textPrimary,
+                        maxLines = 1
                     )
                     Text(
                         text = targetTitle,
-                        fontSize = 12.5.sp,
-                        color = palette.textMuted,
+                        fontSize = 13.sp,
+                        fontWeight = FontWeight.Normal,
+                        color = if (palette.isDark) Color(0xFF888888) else palette.textMuted,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis
                     )
                 }
 
-                if (existingMapping != null) {
-                    Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                        if (existingMapping.anchors.isNotEmpty()) {
-                            TextButton(
-                                onClick = onClearAnchors,
-                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp)
-                            ) {
-                                Text("Clear Anchors", fontSize = 12.sp)
-                            }
-                        }
-                        TextButton(
-                            onClick = onRemoveMapping,
-                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp)
-                        ) {
-                            Text("Unmap", fontSize = 12.5.sp, fontWeight = FontWeight.SemiBold, color = Color(0xFFEF4444))
-                        }
-                    }
-                }
-            }
-
-            // Compact precedence notice (never crowds the Save button)
-            if (isCategoryTarget) {
-                Text(
-                    text = "Applies across all audio files inside this category and overrides their individual mappings.",
-                    fontSize = 11.5.sp,
-                    color = palette.audioAccent.copy(alpha = 0.85f)
-                )
-            } else if (parentOverrideCategoryTitle != null) {
-                Text(
-                    text = "Category \"$parentOverrideCategoryTitle\" currently overrides this file until unmapped.",
-                    fontSize = 11.5.sp,
-                    color = Color(0xFFF59E0B)
-                )
-            }
-
-            // Optional PDF toggle: Contents vs Manual Pages
-            if (isPdfBook && hasToc) {
                 Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .clip(RoundedCornerShape(10.dp))
-                        .background(palette.surfaceColor)
-                        .padding(3.dp),
-                    horizontalArrangement = Arrangement.spacedBy(4.dp)
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(12.dp)
                 ) {
-                    listOf(false to "Book Contents", true to "Manual Pages").forEach { (manual, label) ->
-                        val active = useManualPages == manual
+                    if (existingMapping != null) {
                         Box(
                             modifier = Modifier
-                                .weight(1f)
-                                .clip(RoundedCornerShape(8.dp))
-                                .background(if (active) palette.menuSurface else Color.Transparent)
-                                .clickable { useManualPages = manual }
-                                .padding(vertical = 7.dp),
+                                .clip(CircleShape)
+                                .background(Color(0xFFDC2626))
+                                .clickable {
+                                    activePickerEndpoint = null
+                                    focusManager.clearFocus()
+                                    keyboardController?.hide()
+                                    onRemoveMapping()
+                                }
+                                .padding(horizontal = 13.dp, vertical = 6.dp),
                             contentAlignment = Alignment.Center
                         ) {
                             Text(
-                                text = label,
-                                fontSize = 12.5.sp,
-                                fontWeight = if (active) FontWeight.SemiBold else FontWeight.Normal,
-                                color = if (active) palette.textPrimary else palette.textMuted
+                                text = "Unlink",
+                                fontSize = 13.sp,
+                                fontWeight = FontWeight.Medium,
+                                color = Color.White
                             )
                         }
+                    }
+
+                    Box(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(8.dp))
+                            .clickable {
+                                activePickerEndpoint = null
+                                focusManager.clearFocus()
+                                keyboardController?.hide()
+                                onSave(
+                                    saveTitle,
+                                    effectiveStartPage0,
+                                    effectiveEndPage0,
+                                    effectiveStartChar,
+                                    effectiveEndChar
+                                )
+                            }
+                            .padding(horizontal = 6.dp, vertical = 6.dp),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Text(
+                            text = "Save",
+                            fontSize = 15.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = if (palette.isDark) Color(0xFFE0E0E0) else palette.textPrimary
+                        )
                     }
                 }
             }
 
-            if (useManualPages && isPdfBook) {
-                // Manual PDF page range
-                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                    Text(
-                        text = "Page Range (1–$totalPdfPages)",
-                        fontSize = 12.5.sp,
-                        fontWeight = FontWeight.Medium,
-                        color = palette.textSecondary
-                    )
-                    Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                        OutlinedTextField(
-                            value = startPageText,
-                            onValueChange = { startPageText = it.filter(Char::isDigit) },
-                            label = { Text("Start Page") },
-                            singleLine = true,
-                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
-                            modifier = Modifier.weight(1f)
-                        )
-                        OutlinedTextField(
-                            value = endPageText,
-                            onValueChange = { endPageText = it.filter(Char::isDigit) },
-                            label = { Text("End Page") },
-                            singleLine = true,
-                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
-                            modifier = Modifier.weight(1f)
-                        )
-                    }
-                    TextButton(
-                        onClick = { startPageText = (currentBookPageIndex + 1).toString() },
-                        contentPadding = PaddingValues(horizontal = 4.dp, vertical = 2.dp)
-                    ) {
-                        Text(
-                            text = "Set Start to Current Page (p.${currentBookPageIndex + 1})",
-                            fontSize = 12.5.sp,
-                            color = palette.audioAccent
-                        )
-                    }
-                    Button(
-                        onClick = {
-                            val sp = ((startPageText.toIntOrNull() ?: 1) - 1)
-                                .coerceIn(0, (totalPdfPages - 1).coerceAtLeast(0))
-                            val ep = ((endPageText.toIntOrNull() ?: (sp + 1)) - 1)
-                                .coerceIn(sp, (totalPdfPages - 1).coerceAtLeast(0))
-                            onSave("Pages ${sp + 1}–${ep + 1}", sp, ep, 0, 0)
-                        },
-                        modifier = Modifier.fillMaxWidth(),
-                        colors = ButtonDefaults.buttonColors(
-                            containerColor = palette.audioAccent,
-                            contentColor = palette.onAudioAccent
-                        )
-                    ) {
-                        Text("Save Page Range", fontWeight = FontWeight.SemiBold)
-                    }
-                }
-            } else if (!hasToc) {
-                // EPUB without TOC fallback
-                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                    Text(
-                        text = "This book has no Table of Contents entries. You can map this audio starting from your current reading position.",
-                        fontSize = 13.sp,
-                        color = palette.textSecondary
-                    )
-                    Button(
-                        onClick = {
-                            onSave("From current position", 0, 0, currentBookCharOffset, 0)
-                        },
-                        modifier = Modifier.fillMaxWidth(),
-                        colors = ButtonDefaults.buttonColors(
-                            containerColor = palette.audioAccent,
-                            contentColor = palette.onAudioAccent
-                        )
-                    ) {
-                        Text("Map from Current Position", fontWeight = FontWeight.SemiBold)
-                    }
-                }
-            } else {
-                // Interactive Start/End pills + Draggable Range-Handle TOC list
-                val startChapterTitle = bookChapters[startIdx.coerceIn(0, bookChapters.lastIndex)].title
-                val endChapterTitle = bookChapters[endIdx.coerceIn(0, bookChapters.lastIndex)].title
-
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    RangeEndpointPill(
-                        label = "START",
-                        value = startChapterTitle,
-                        isFocused = handleFocus == RangeHandleFocus.START,
-                        onClick = {
-                            handleFocus = if (handleFocus == RangeHandleFocus.START) {
-                                RangeHandleFocus.AUTO
-                            } else {
-                                RangeHandleFocus.START
-                            }
-                            coroutineScope.launch {
-                                listState.animateScrollToItem((startIdx - 1).coerceAtLeast(0))
-                            }
-                        },
-                        modifier = Modifier.weight(1f)
-                    )
-                    Text(
-                        text = "→",
-                        fontSize = 14.sp,
-                        color = palette.textMuted
-                    )
-                    RangeEndpointPill(
-                        label = "END",
-                        value = endChapterTitle,
-                        isFocused = handleFocus == RangeHandleFocus.END,
-                        onClick = {
-                            handleFocus = if (handleFocus == RangeHandleFocus.END) {
-                                RangeHandleFocus.AUTO
-                            } else {
-                                RangeHandleFocus.END
-                            }
-                            coroutineScope.launch {
-                                listState.animateScrollToItem((endIdx - 1).coerceAtLeast(0))
-                            }
-                        },
-                        modifier = Modifier.weight(1f)
-                    )
-                }
-
-                Text(
-                    text = when (handleFocus) {
-                        RangeHandleFocus.START -> "Tap a chapter below to set Start, or drag the handles"
-                        RangeHandleFocus.END -> "Tap a chapter below to set End, or drag the handles"
-                        RangeHandleFocus.AUTO -> "Drag Start / End handles or tap chapters to set range"
-                    },
-                    fontSize = 11.5.sp,
-                    color = palette.textMuted
-                )
-
-                // Outer Box hosts the scrollable TOC + persistent floating START & END drag handles
-                // so dragging a handle continuously across many chapters NEVER cancels pointerInput!
-                var isDraggingStart by remember { mutableStateOf(false) }
-                var isDraggingEnd by remember { mutableStateOf(false) }
-                val handlePillHeightPx = with(density) { 24.dp.toPx() }
-                val listContentTopPadPx = with(density) { 14.dp.toPx() }
-
-                // Weight(1f, fill = false) guarantees the pinned Save Mapping footer below
-                // ALWAYS stays visible on every screen height (including Category mapping).
-                Box(
+            // =================================================================
+            // CONDITIONAL AMBER WARNING BANNER (Hidden completely when no warnings)
+            // =================================================================
+            AnimatedVisibility(
+                visible = warnings.isNotEmpty(),
+                enter = expandVertically(
+                    animationSpec = tween(durationMillis = 200, easing = FastOutSlowInEasing),
+                    expandFrom = Alignment.Top
+                ) + fadeIn(animationSpec = tween(durationMillis = 180)),
+                exit = shrinkVertically(
+                    animationSpec = tween(durationMillis = 180, easing = FastOutSlowInEasing),
+                    shrinkTowards = Alignment.Top
+                ) + fadeOut(animationSpec = tween(durationMillis = 140))
+            ) {
+                Column(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .weight(1f, fill = false)
-                        .heightIn(min = 140.dp, max = 360.dp)
-                        .clip(RoundedCornerShape(14.dp))
-                        .background(palette.surfaceColor.copy(alpha = 0.35f))
-                        .border(1.dp, palette.sheetDividerColor, RoundedCornerShape(14.dp))
+                        .padding(horizontal = 24.dp)
+                        .padding(bottom = 8.dp)
+                        .clip(RoundedCornerShape(10.dp))
+                        .background(
+                            if (palette.isDark) Color(0xFFF59E0B).copy(alpha = 0.11f)
+                            else Color(0xFFF59E0B).copy(alpha = 0.13f)
+                        )
+                        .border(
+                            width = 1.dp,
+                            color = if (palette.isDark) Color(0xFFF59E0B).copy(alpha = 0.24f)
+                            else Color(0xFFD97706).copy(alpha = 0.30f),
+                            shape = RoundedCornerShape(10.dp)
+                        )
+                        .padding(horizontal = 12.dp, vertical = 9.dp),
+                    verticalArrangement = Arrangement.spacedBy(4.dp)
                 ) {
+                    warnings.forEach { msg ->
+                        Text(
+                            text = msg,
+                            fontSize = 12.5.sp,
+                            lineHeight = 17.sp,
+                            fontWeight = FontWeight.Normal,
+                            color = if (palette.isDark) Color(0xFFFEF3C7).copy(alpha = 0.85f) else Color(0xFF92400E)
+                        )
+                    }
+                }
+            }
+
+            if (existingMapping != null && existingMapping.anchors.isNotEmpty()) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 24.dp)
+                        .padding(bottom = 4.dp),
+                    horizontalArrangement = Arrangement.End
+                ) {
+                    Text(
+                        text = "Clear ${existingMapping.anchors.size} sync ${if (existingMapping.anchors.size == 1) "anchor" else "anchors"}",
+                        fontSize = 11.5.sp,
+                        fontWeight = FontWeight.Medium,
+                        color = palette.audioAccent,
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(6.dp))
+                            .clickable(onClick = onClearAnchors)
+                            .padding(horizontal = 6.dp, vertical = 2.dp)
+                    )
+                }
+            }
+
+            // =================================================================
+            // MAIN CONTENT: Continuous Animated Glassmorphic Selection + TOC + Picker + Page Pill
+            // =================================================================
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .weight(1f)
+                    .clipToBounds()
+            ) {
+                if (!hasToc) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .padding(horizontal = 28.dp)
+                            .padding(bottom = 76.dp),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Column(
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Text(
+                                text = "No Table of Contents",
+                                fontSize = 15.sp,
+                                fontWeight = FontWeight.Medium,
+                                color = palette.textPrimary
+                            )
+                            Text(
+                                text = if (isPdfBook || safeTotalPages > 1) {
+                                    "Tap the start or end page below (1–$safeTotalPages) and tap Save."
+                                } else {
+                                    "Tap Save to link this audio starting from your current reading position."
+                                },
+                                fontSize = 13.sp,
+                                color = palette.textMuted,
+                                textAlign = TextAlign.Center
+                            )
+                        }
+                    }
+                } else {
+                    val layoutInfo = listState.layoutInfo
+                    val visibleItems = layoutInfo.visibleItemsInfo
+                    val viewportHeightPx = layoutInfo.viewportSize.height.toFloat().coerceAtLeast(1f)
+                    val usableBottomPx = (viewportHeightPx - bottomOverlayReservePx).coerceAtLeast(minRowPx * 2f)
+
+                    val firstVisIdx = visibleItems.firstOrNull()?.index ?: 0
+                    val lastVisIdx = visibleItems.lastOrNull()?.index ?: -1
+                    val startItemInfo = visibleItems.firstOrNull { it.index == startIdx }
+                    val endItemInfo = visibleItems.firstOrNull { it.index == endIdx }
+
+                    val isSelectionInViewport = visibleItems.isNotEmpty() &&
+                        ((endIdx >= firstVisIdx && startIdx <= lastVisIdx) || isDraggingHandle)
+
+                    val anchorTopY = when {
+                        startItemInfo != null -> listContentTopPadPx + startItemInfo.offset
+                        startIdx < firstVisIdx -> -24f
+                        else -> viewportHeightPx + 24f
+                    }
+                    val anchorBottomY = when {
+                        endItemInfo != null -> listContentTopPadPx + endItemInfo.offset + endItemInfo.size
+                        endIdx > lastVisIdx -> viewportHeightPx + 24f
+                        else -> -24f
+                    }
+
+                    val rawBoxTopY = if (isDraggingStart && liveDragTopY != null) {
+                        liveDragTopY!!
+                    } else {
+                        anchorTopY + topSnapOffset.value
+                    }
+                    val rawBoxBottomY = if (isDraggingEnd && liveDragBottomY != null) {
+                        liveDragBottomY!!
+                    } else {
+                        anchorBottomY + bottomSnapOffset.value
+                    }
+
+                    val boxTopY = minOf(rawBoxTopY, rawBoxBottomY - minRowPx)
+                    val boxBottomY = maxOf(rawBoxBottomY, boxTopY + minRowPx)
+
+                    // LAYER 0: Continuous, silky-smooth glassmorphic sky-blue selection overlay + curved left rail
+                    if (isSelectionInViewport && boxBottomY > 0f && boxTopY < viewportHeightPx) {
+                        val horizPadPx = with(density) { 14.dp.toPx() }
+                        val cornerPx = with(density) { 10.dp.toPx() }
+                        val railWidthPx = with(density) { 2.dp.toPx() }
+
+                        Canvas(
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .zIndex(0f)
+                        ) {
+                            val left = horizPadPx
+                            val right = (size.width - horizPadPx).coerceAtLeast(left + 1f)
+                            val top = boxTopY.coerceIn(-cornerPx * 2f, size.height)
+                            val bottom = boxBottomY.coerceIn(top, size.height + cornerPx * 2f)
+                            val rectHeight = (bottom - top).coerceAtLeast(0f)
+                            if (rectHeight > 0.5f) {
+                                val rrect = RoundRect(
+                                    left = left,
+                                    top = top,
+                                    right = right,
+                                    bottom = bottom,
+                                    cornerRadius = CornerRadius(cornerPx, cornerPx)
+                                )
+                                val clipBoxPath = Path().apply { addRoundRect(rrect) }
+                                clipPath(clipBoxPath) {
+                                    drawRect(
+                                        color = selectionTint,
+                                        topLeft = Offset(left, top),
+                                        size = Size(right - left, rectHeight)
+                                    )
+                                    drawRect(
+                                        color = skyAccent,
+                                        topLeft = Offset(left, top),
+                                        size = Size(railWidthPx, rectHeight)
+                                    )
+                                }
+                            }
+                        }
+                    }
+
+                    // LAYER 1: Constant-height TOC rows (zero vertical layout jitter while sliding handles!)
                     LazyColumn(
                         state = listState,
-                        modifier = Modifier.fillMaxWidth(),
-                        contentPadding = PaddingValues(vertical = 14.dp)
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .zIndex(1f),
+                        contentPadding = PaddingValues(
+                            start = 14.dp,
+                            end = 14.dp,
+                            top = 14.dp,
+                            bottom = 86.dp
+                        )
                     ) {
                         itemsIndexed(
                             items = bookChapters,
                             key = { idx, ch -> "${ch.id}_$idx" },
-                            contentType = { _, _ -> "range_toc_row" }
+                            contentType = { _, _ -> "link_toc_row" }
                         ) { idx, chapter ->
                             val isInRange = idx in startIdx..endIdx
                             val isStartRow = idx == startIdx
                             val isEndRow = idx == endIdx
-                            val indentDp = (chapter.depth.coerceIn(0, 4) * 14).dp
-                            val trailingMeta = if (isPdfBook) {
-                                "p.${chapter.startPageIndex + 1}"
-                            } else {
-                                val pct = ((chapter.startCharOffset.toFloat() / totalBookChars.toFloat()) * 100f)
-                                    .roundToInt()
-                                    .coerceIn(0, 100)
-                                "$pct%"
+                            val isBoundaryRow = isStartRow || isEndRow
+                            val isPartHeading = chapter.depth == 0
+                            val pageLabel = chapterStartPage1(
+                                chapter = chapter,
+                                isPdfBook = isPdfBook,
+                                totalChars = totalBookChars,
+                                totalPages = safeTotalPages
+                            ).toString()
+
+                            val rowAlpha by animateFloatAsState(
+                                targetValue = if (isInRange) 1f else 0.42f,
+                                animationSpec = tween(durationMillis = 180, easing = FastOutSlowInEasing),
+                                label = "toc_row_alpha"
+                            )
+                            val targetTitleColor = when {
+                                isInRange && isBoundaryRow ->
+                                    if (palette.isDark) Color(0xFFE8E8EC) else palette.textPrimary
+                                isInRange ->
+                                    if (palette.isDark) Color(0xFF98989F) else palette.textSecondary
+                                else ->
+                                    if (palette.isDark) Color(0xFF888888) else palette.textMuted
                             }
+                            val targetNumberColor = when {
+                                isInRange && isBoundaryRow ->
+                                    if (palette.isDark) Color(0xFFE8E8EC) else palette.textPrimary
+                                isInRange ->
+                                    if (palette.isDark) Color(0xFF8E8E93) else palette.textMuted
+                                else ->
+                                    if (palette.isDark) Color(0xFF888888) else palette.textMuted
+                            }
+                            val animTitleColor by animateColorAsState(
+                                targetValue = targetTitleColor,
+                                animationSpec = tween(durationMillis = 180, easing = FastOutSlowInEasing),
+                                label = "toc_title_color"
+                            )
+                            val animNumberColor by animateColorAsState(
+                                targetValue = targetNumberColor,
+                                animationSpec = tween(durationMillis = 180, easing = FastOutSlowInEasing),
+                                label = "toc_num_color"
+                            )
 
-                            Column(modifier = Modifier.fillMaxWidth()) {
-                                if (isStartRow) {
-                                    Box(
-                                        modifier = Modifier
-                                            .fillMaxWidth()
-                                            .height(2.dp)
-                                            .background(palette.audioAccent)
-                                    )
-                                }
+                            val textIndentDp = (chapter.depth.coerceIn(0, 4) * 12).dp
 
-                                Row(
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .background(
-                                            if (isInRange) palette.audioAccent.copy(alpha = 0.13f) else Color.Transparent
-                                        )
-                                        .clickable {
-                                            when (handleFocus) {
-                                                RangeHandleFocus.START -> {
-                                                    startIdx = idx
-                                                    if (endIdx < idx) endIdx = idx
-                                                    handleFocus = RangeHandleFocus.AUTO
-                                                }
-
-                                                RangeHandleFocus.END -> {
-                                                    endIdx = idx
-                                                    if (startIdx > idx) startIdx = idx
-                                                    handleFocus = RangeHandleFocus.AUTO
-                                                }
-
-                                                RangeHandleFocus.AUTO -> {
-                                                    when {
-                                                        idx < startIdx -> startIdx = idx
-                                                        idx > endIdx -> endIdx = idx
-                                                        startIdx == endIdx -> Unit
-                                                        else -> {
-                                                            val distToStart = idx - startIdx
-                                                            val distToEnd = endIdx - idx
-                                                            if (distToStart <= distToEnd) {
-                                                                startIdx = idx
-                                                            } else {
-                                                                endIdx = idx
-                                                            }
-                                                        }
-                                                    }
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .graphicsLayer { alpha = rowAlpha }
+                                    .clickable {
+                                        if (activePickerEndpoint != null) {
+                                            focusManager.clearFocus()
+                                            keyboardController?.hide()
+                                            activePickerEndpoint = null
+                                            return@clickable
+                                        }
+                                        var nextStart = startIdx
+                                        var nextEnd = endIdx
+                                        when {
+                                            idx < startIdx -> nextStart = idx
+                                            idx > endIdx -> nextEnd = idx
+                                            startIdx == endIdx -> Unit
+                                            else -> {
+                                                val distToStart = idx - startIdx
+                                                val distToEnd = endIdx - idx
+                                                if (distToStart <= distToEnd) {
+                                                    nextStart = idx
+                                                } else {
+                                                    nextEnd = idx
                                                 }
                                             }
-                                            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                                         }
-                                        .padding(
-                                            top = if (isStartRow) 10.dp else 0.dp,
-                                            bottom = if (isEndRow) 10.dp else 0.dp,
-                                            end = 14.dp
-                                        ),
-                                    verticalAlignment = Alignment.CenterVertically
-                                ) {
-                                    // Continuous left accent rail spanning startIdx..endIdx
-                                    Box(
-                                        modifier = Modifier
-                                            .width(3.5.dp)
-                                            .height(44.dp)
-                                            .background(if (isInRange) palette.audioAccent else Color.Transparent)
+                                        if (nextStart != startIdx || nextEnd != endIdx) {
+                                            val visible = buildVisibleRowBounds()
+                                            val oldTop = visible.firstOrNull { it.index == startIdx }?.topPx
+                                            val newTop = visible.firstOrNull { it.index == nextStart }?.topPx
+                                            val oldBot = visible.firstOrNull { it.index == endIdx }?.bottomPx
+                                            val newBot = visible.firstOrNull { it.index == nextEnd }?.bottomPx
+                                            startIdx = nextStart
+                                            endIdx = nextEnd
+                                            syncPageNumsFromTocRange(nextStart, nextEnd)
+                                            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                            if (oldTop != null && newTop != null && oldTop != newTop) {
+                                                coroutineScope.launch {
+                                                    topSnapOffset.snapTo(oldTop - newTop)
+                                                    topSnapOffset.animateTo(
+                                                        0f,
+                                                        spring(dampingRatio = 0.82f, stiffness = Spring.StiffnessMediumLow)
+                                                    )
+                                                }
+                                            }
+                                            if (oldBot != null && newBot != null && oldBot != newBot) {
+                                                coroutineScope.launch {
+                                                    bottomSnapOffset.snapTo(oldBot - newBot)
+                                                    bottomSnapOffset.animateTo(
+                                                        0f,
+                                                        spring(dampingRatio = 0.82f, stiffness = Spring.StiffnessMediumLow)
+                                                    )
+                                                }
+                                            }
+                                        }
+                                    }
+                                    .padding(
+                                        start = 14.dp + textIndentDp,
+                                        end = 12.dp,
+                                        top = if (isPartHeading) 13.dp else 10.dp,
+                                        bottom = if (isPartHeading) 11.dp else 10.dp
                                     )
-                                    Spacer(modifier = Modifier.width(10.dp + indentDp))
+                            ) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.Top
+                                ) {
                                     Text(
                                         text = chapter.title,
-                                        fontSize = if (chapter.depth == 0) 14.sp else 13.sp,
-                                        fontWeight = if (isInRange) FontWeight.SemiBold else FontWeight.Normal,
-                                        color = if (isInRange) palette.textPrimary else palette.textSecondary,
+                                        fontSize = if (isPartHeading) 14.5.sp else 13.5.sp,
+                                        lineHeight = 19.sp,
+                                        fontWeight = when {
+                                            isInRange && isBoundaryRow -> FontWeight.SemiBold
+                                            isPartHeading -> FontWeight.SemiBold
+                                            else -> FontWeight.Normal
+                                        },
+                                        letterSpacing = if (isPartHeading && !isInRange) 0.3.sp else (-0.1).sp,
+                                        color = animTitleColor,
                                         maxLines = 2,
                                         overflow = TextOverflow.Ellipsis,
                                         modifier = Modifier
                                             .weight(1f)
-                                            .padding(vertical = 10.dp)
+                                            .padding(end = 14.dp)
                                     )
-                                    Spacer(modifier = Modifier.width(8.dp))
-                                    Text(
-                                        text = trailingMeta,
-                                        fontSize = 11.5.sp,
-                                        color = if (isInRange) palette.audioAccent else palette.textMuted,
-                                        style = TextStyle(fontFeatureSettings = "tnum")
-                                    )
-                                }
 
-                                if (isEndRow) {
-                                    Box(
-                                        modifier = Modifier
-                                            .fillMaxWidth()
-                                            .height(2.dp)
-                                            .background(palette.audioAccent)
-                                    )
-                                } else if (idx < bookChapters.lastIndex && !isInRange) {
-                                    HorizontalDivider(
-                                        modifier = Modifier.padding(start = 14.dp, end = 14.dp),
-                                        color = palette.borderSubtle.copy(alpha = 0.35f)
+                                    Text(
+                                        text = pageLabel,
+                                        fontSize = if (isInRange && isBoundaryRow) 13.5.sp else 12.5.sp,
+                                        fontWeight = when {
+                                            isInRange && isStartRow -> FontWeight.SemiBold
+                                            isInRange && isEndRow -> FontWeight.Medium
+                                            else -> FontWeight.Normal
+                                        },
+                                        color = animNumberColor,
+                                        style = TextStyle(fontFeatureSettings = "tnum")
                                     )
                                 }
                             }
                         }
                     }
 
-                    // Persistent floating START & END drag handles overlaid on the exact selection edges
-                    val layoutInfo = listState.layoutInfo
-                    val visibleItems = layoutInfo.visibleItemsInfo
-                    val viewportHeightPx = (layoutInfo.viewportEndOffset - layoutInfo.viewportStartOffset)
-                        .coerceAtLeast(1)
-                    val maxHandleY = (viewportHeightPx - handlePillHeightPx).coerceAtLeast(0f)
+                    // LAYER 2: Smooth Continuous Draggable Top-Center & Bottom-Right Sky-Blue Bar Handles
+                    val showStartHandle = isDraggingStart ||
+                        (startItemInfo != null && boxTopY in -8f..(usableBottomPx + 8f))
+                    val showEndHandle = isDraggingEnd ||
+                        (endItemInfo != null && boxBottomY in -8f..(usableBottomPx + 12f))
 
-                    val startItemInfo = visibleItems.firstOrNull { it.index == startIdx }
-                    val showStartHandle = startItemInfo != null || isDraggingStart
-                    val startHandleY = when {
-                        startItemInfo != null ->
-                            (listContentTopPadPx + startItemInfo.offset - handlePillHeightPx * 0.5f)
-                                .coerceIn(0f, maxHandleY)
-                        isDraggingStart -> 0f
-                        else -> 0f
-                    }
+                    val topHandleY = (boxTopY - handleTouchHeightPx * 0.5f)
+                        .coerceIn(-handleTouchHeightPx * 0.3f, usableBottomPx - handleTouchHeightPx * 0.5f)
+                    val bottomHandleY = (boxBottomY - handleTouchHeightPx * 0.5f)
+                        .coerceIn(-handleTouchHeightPx * 0.3f, usableBottomPx - handleTouchHeightPx * 0.5f)
 
-                    val endItemInfo = visibleItems.firstOrNull { it.index == endIdx }
-                    val showEndHandle = endItemInfo != null || isDraggingEnd
-                    val endHandleY = when {
-                        endItemInfo != null ->
-                            (listContentTopPadPx + endItemInfo.offset + endItemInfo.size - handlePillHeightPx * 0.5f)
-                                .coerceIn(0f, maxHandleY)
-                        isDraggingEnd -> maxHandleY
-                        else -> maxHandleY
-                    }
-
-                    // Persistent START handle (left-aligned on top border of startIdx)
-                    FloatingRangeHandlePill(
-                        label = "START",
-                        yOffsetPx = startHandleY,
+                    // Top-Center Sky-Blue Range Handle
+                    ContinuousRangeBarHandle(
+                        handleKey = "top_range_handle",
+                        yOffsetPx = topHandleY,
                         visible = showStartHandle,
                         isDragging = isDraggingStart,
-                        modifier = Modifier.align(Alignment.TopStart),
-                        onDragActiveChanged = { active ->
-                            isDraggingStart = active
-                            isDraggingHandle = active || isDraggingEnd
+                        barColor = skyAccent,
+                        modifier = Modifier.align(Alignment.TopCenter),
+                        onDragStart = {
+                            activePickerEndpoint = null
+                            focusManager.clearFocus()
+                            keyboardController?.hide()
+                            coroutineScope.launch { topSnapOffset.stop() }
+                            liveDragTopY = boxTopY.coerceIn(0f, usableBottomPx - minRowPx)
+                            isDraggingStart = true
+                            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                         },
-                        onStepDelta = { stepDelta ->
-                            val next = (startIdx + stepDelta).coerceIn(0, endIdx)
-                            if (next != startIdx) {
-                                startIdx = next
+                        onDragDelta = { deltaY ->
+                            val currentBottomLimit = (boxBottomY - minRowPx).coerceAtLeast(0f)
+                            val nextY = ((liveDragTopY ?: boxTopY) + deltaY)
+                                .coerceIn(0f, minOf(currentBottomLimit, usableBottomPx - minRowPx))
+                            liveDragTopY = nextY
+                            val visible = buildVisibleRowBounds()
+                            val nearest = findNearestStartIndexForY(
+                                visibleRows = visible,
+                                dragY = nextY,
+                                maxIndex = endIdx,
+                                fallbackIndex = startIdx
+                            )
+                            if (nearest != startIdx) {
+                                startIdx = nearest
+                                syncPageNumsFromTocRange(nearest, endIdx)
                                 haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                val firstVis = listState.firstVisibleItemIndex
-                                val lastVis = listState.layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: 0
-                                if (next <= firstVis) {
-                                    coroutineScope.launch { listState.animateScrollToItem((next - 1).coerceAtLeast(0)) }
-                                } else if (next >= lastVis) {
-                                    coroutineScope.launch { listState.animateScrollToItem((next - 2).coerceAtLeast(0)) }
-                                }
                             }
                         },
-                        stepPxProvider = {
-                            val infos = listState.layoutInfo.visibleItemsInfo
-                            if (infos.isNotEmpty()) {
-                                (infos.sumOf { it.size } / infos.size).toFloat().coerceAtLeast(defaultStepPx * 0.7f)
-                            } else {
-                                defaultStepPx
+                        onDragFinish = {
+                            val releaseY = liveDragTopY ?: boxTopY
+                            val visible = buildVisibleRowBounds()
+                            val nearest = findNearestStartIndexForY(
+                                visibleRows = visible,
+                                dragY = releaseY,
+                                maxIndex = endIdx,
+                                fallbackIndex = startIdx
+                            )
+                            startIdx = nearest
+                            syncPageNumsFromTocRange(nearest, endIdx)
+                            val targetTop = visible.firstOrNull { it.index == nearest }?.topPx
+                            isDraggingStart = false
+                            liveDragTopY = null
+                            if (targetTop != null) {
+                                coroutineScope.launch {
+                                    topSnapOffset.snapTo(releaseY - targetTop)
+                                    topSnapOffset.animateTo(
+                                        0f,
+                                        spring(dampingRatio = 0.80f, stiffness = Spring.StiffnessMediumLow)
+                                    )
+                                }
                             }
                         }
                     )
 
-                    // Persistent END handle (right-aligned on bottom border of endIdx)
-                    FloatingRangeHandlePill(
-                        label = "END",
-                        yOffsetPx = endHandleY,
+                    // Bottom-Right Sky-Blue Range Handle
+                    ContinuousRangeBarHandle(
+                        handleKey = "bottom_range_handle",
+                        yOffsetPx = bottomHandleY,
                         visible = showEndHandle,
                         isDragging = isDraggingEnd,
-                        modifier = Modifier.align(Alignment.TopEnd),
-                        onDragActiveChanged = { active ->
-                            isDraggingEnd = active
-                            isDraggingHandle = active || isDraggingStart
+                        barColor = skyAccent,
+                        modifier = Modifier
+                            .align(Alignment.TopEnd)
+                            .padding(end = 14.dp),
+                        onDragStart = {
+                            activePickerEndpoint = null
+                            focusManager.clearFocus()
+                            keyboardController?.hide()
+                            coroutineScope.launch { bottomSnapOffset.stop() }
+                            liveDragBottomY = boxBottomY.coerceIn(minRowPx, usableBottomPx)
+                            isDraggingEnd = true
+                            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                         },
-                        onStepDelta = { stepDelta ->
-                            val next = (endIdx + stepDelta).coerceIn(startIdx, bookChapters.lastIndex)
-                            if (next != endIdx) {
-                                endIdx = next
+                        onDragDelta = { deltaY ->
+                            val currentTopLimit = (boxTopY + minRowPx).coerceAtLeast(minRowPx)
+                            val nextY = ((liveDragBottomY ?: boxBottomY) + deltaY)
+                                .coerceIn(minOf(currentTopLimit, usableBottomPx), usableBottomPx)
+                            liveDragBottomY = nextY
+                            val visible = buildVisibleRowBounds()
+                            val nearest = findNearestEndIndexForY(
+                                visibleRows = visible,
+                                dragY = nextY,
+                                minIndex = startIdx,
+                                lastIndex = bookChapters.lastIndex,
+                                fallbackIndex = endIdx
+                            )
+                            if (nearest != endIdx) {
+                                endIdx = nearest
+                                syncPageNumsFromTocRange(startIdx, nearest)
                                 haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                val firstVis = listState.firstVisibleItemIndex
-                                val lastVis = listState.layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: 0
-                                if (next >= lastVis) {
-                                    coroutineScope.launch { listState.animateScrollToItem((next - 3).coerceAtLeast(0)) }
-                                } else if (next <= firstVis) {
-                                    coroutineScope.launch { listState.animateScrollToItem((next - 1).coerceAtLeast(0)) }
-                                }
                             }
                         },
-                        stepPxProvider = {
-                            val infos = listState.layoutInfo.visibleItemsInfo
-                            if (infos.isNotEmpty()) {
-                                (infos.sumOf { it.size } / infos.size).toFloat().coerceAtLeast(defaultStepPx * 0.7f)
-                            } else {
-                                defaultStepPx
+                        onDragFinish = {
+                            val releaseY = liveDragBottomY ?: boxBottomY
+                            val visible = buildVisibleRowBounds()
+                            val nearest = findNearestEndIndexForY(
+                                visibleRows = visible,
+                                dragY = releaseY,
+                                minIndex = startIdx,
+                                lastIndex = bookChapters.lastIndex,
+                                fallbackIndex = endIdx
+                            )
+                            endIdx = nearest
+                            syncPageNumsFromTocRange(startIdx, nearest)
+                            val targetBottom = visible.firstOrNull { it.index == nearest }?.bottomPx
+                            isDraggingEnd = false
+                            liveDragBottomY = null
+                            if (targetBottom != null) {
+                                coroutineScope.launch {
+                                    bottomSnapOffset.snapTo(releaseY - targetBottom)
+                                    bottomSnapOffset.animateTo(
+                                        0f,
+                                        spring(dampingRatio = 0.80f, stiffness = Spring.StiffnessMediumLow)
+                                    )
+                                }
                             }
                         }
                     )
                 }
 
-                // Pinned live range summary + Save button
-                if (resolvedRange != null) {
-                    val rangeSub = if (isPdfBook) {
-                        "Pages ${resolvedRange.startPageIndex + 1}–${resolvedRange.endPageIndex + 1} · ${resolvedRange.sectionCount} ${if (resolvedRange.sectionCount == 1) "section" else "sections"}"
-                    } else {
-                        val sPct = ((resolvedRange.startCharOffset.toFloat() / totalBookChars.toFloat()) * 100f)
-                            .roundToInt().coerceIn(0, 100)
-                        val ePct = ((resolvedRange.endCharOffset.toFloat() / totalBookChars.toFloat()) * 100f)
-                            .roundToInt().coerceIn(sPct, 100)
-                        "$sPct% – $ePct% of book · ${resolvedRange.sectionCount} ${if (resolvedRange.sectionCount == 1) "section" else "sections"}"
+                // =============================================================
+                // LAYER 3: Dismiss scrim + Floating Picker Wheel & Manual Input Overlay
+                // =============================================================
+                val currentPicker = activePickerEndpoint
+                if (currentPicker != null) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .zIndex(7f)
+                            .background(Color.Black.copy(alpha = if (palette.isDark) 0.48f else 0.22f))
+                            .clickable(
+                                interactionSource = remember { MutableInteractionSource() },
+                                indication = null
+                            ) {
+                                focusManager.clearFocus()
+                                keyboardController?.hide()
+                                activePickerEndpoint = null
+                            }
+                    )
+                }
+
+                androidx.compose.animation.AnimatedVisibility(
+                    visible = currentPicker != null,
+                    modifier = Modifier
+                        .align(Alignment.BottomCenter)
+                        .zIndex(9f)
+                        .padding(horizontal = 16.dp)
+                        .padding(bottom = 66.dp),
+                    enter = fadeIn(tween(170)) + expandVertically(
+                        animationSpec = tween(210, easing = FastOutSlowInEasing),
+                        expandFrom = Alignment.Bottom
+                    ),
+                    exit = fadeOut(tween(130)) + shrinkVertically(
+                        animationSpec = tween(170, easing = FastOutSlowInEasing),
+                        shrinkTowards = Alignment.Bottom
+                    )
+                ) {
+                    val endpoint = currentPicker ?: PagePickerEndpoint.START
+                    val pickerMin = if (endpoint == PagePickerEndpoint.START) 1 else effectiveStartPage1
+                    val pickerMax = if (endpoint == PagePickerEndpoint.START) effectiveEndPage1 else safeTotalPages
+                    val pickerSelected = if (endpoint == PagePickerEndpoint.START) effectiveStartPage1 else effectiveEndPage1
+
+                    key(endpoint) {
+                        PageNumberWheelAndManualOverlay(
+                            minPage = pickerMin,
+                            maxPage = pickerMax,
+                            selectedPage = pickerSelected.coerceIn(pickerMin, pickerMax),
+                            accentColor = skyAccent,
+                            onPageSelected = { chosen ->
+                                applyPrecisePageSelection(endpoint, chosen)
+                            },
+                            onDismiss = {
+                                focusManager.clearFocus()
+                                keyboardController?.hide()
+                                activePickerEndpoint = null
+                            }
+                        )
+                    }
+                }
+
+                // =============================================================
+                // LAYER 4: Touch-Prioritized Bottom Page-Range Pill (`185 → 202`)
+                // Full invisible buttons: [start..arrow] for left, [arrow..end] for right
+                // =============================================================
+                if (hasToc || isPdfBook || safeTotalPages > 1) {
+                    val leftActive = activePickerEndpoint == PagePickerEndpoint.START
+                    val rightActive = activePickerEndpoint == PagePickerEndpoint.END
+                    val startLabelColor = when {
+                        leftActive -> skyAccent
+                        palette.isDark -> Color(0xFF9A9AA0)
+                        else -> palette.textSecondary
+                    }
+                    val endLabelColor = when {
+                        rightActive -> skyAccent
+                        palette.isDark -> Color(0xFFE0E0E0)
+                        else -> palette.textPrimary
                     }
 
                     Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.SpaceBetween
+                        modifier = Modifier
+                            .align(Alignment.BottomCenter)
+                            .zIndex(10f)
+                            .padding(bottom = 14.dp)
+                            .width(260.dp)
+                            .height(42.dp)
+                            .clip(RoundedCornerShape(8.dp))
+                            .background(bottomPillBg)
+                            .border(1.dp, bottomPillBorder, RoundedCornerShape(8.dp))
+                            // Shield the entire pill from ever leaking touches to TOC titles behind it
+                            .clickable(
+                                interactionSource = remember { MutableInteractionSource() },
+                                indication = null
+                            ) {},
+                        verticalAlignment = Alignment.CenterVertically
                     ) {
-                        Column(
+                        // Left invisible full-area hit button: start of rectangle -> middle arrow
+                        Box(
                             modifier = Modifier
                                 .weight(1f)
-                                .padding(end = 12.dp)
+                                .fillMaxHeight()
+                                .background(
+                                    if (leftActive) skyAccent.copy(alpha = 0.12f) else Color.Transparent
+                                )
+                                .clickable {
+                                    focusManager.clearFocus()
+                                    keyboardController?.hide()
+                                    activePickerEndpoint = if (leftActive) null else PagePickerEndpoint.START
+                                }
+                                .padding(start = 14.dp, end = 6.dp),
+                            contentAlignment = Alignment.CenterStart
                         ) {
                             Text(
-                                text = resolvedRange.title,
-                                fontSize = 13.sp,
-                                fontWeight = FontWeight.SemiBold,
-                                color = palette.textPrimary,
+                                text = effectiveStartPage1.toString(),
+                                fontSize = 14.sp,
+                                fontWeight = if (leftActive) FontWeight.SemiBold else FontWeight.Normal,
+                                color = startLabelColor,
                                 maxLines = 1,
-                                overflow = TextOverflow.Ellipsis
-                            )
-                            Text(
-                                text = rangeSub,
-                                fontSize = 11.5.sp,
-                                color = palette.textMuted,
                                 style = TextStyle(fontFeatureSettings = "tnum")
                             )
                         }
 
-                        Button(
-                            onClick = {
-                                onSave(
-                                    resolvedRange.title,
-                                    resolvedRange.startPageIndex,
-                                    resolvedRange.endPageIndex,
-                                    resolvedRange.startCharOffset,
-                                    resolvedRange.endCharOffset
+                        // Center arrow (shielded by parent pill)
+                        Text(
+                            text = "→",
+                            fontSize = 14.sp,
+                            color = if (palette.isDark) Color(0xFF888888) else palette.textMuted,
+                            modifier = Modifier.padding(horizontal = 4.dp)
+                        )
+
+                        // Right invisible full-area hit button: just after arrow -> end of rectangle
+                        Box(
+                            modifier = Modifier
+                                .weight(1f)
+                                .fillMaxHeight()
+                                .background(
+                                    if (rightActive) skyAccent.copy(alpha = 0.12f) else Color.Transparent
                                 )
-                            },
-                            colors = ButtonDefaults.buttonColors(
-                                containerColor = palette.audioAccent,
-                                contentColor = palette.onAudioAccent
-                            ),
-                            contentPadding = PaddingValues(horizontal = 18.dp, vertical = 10.dp)
+                                .clickable {
+                                    focusManager.clearFocus()
+                                    keyboardController?.hide()
+                                    activePickerEndpoint = if (rightActive) null else PagePickerEndpoint.END
+                                }
+                                .padding(start = 6.dp, end = 14.dp),
+                            contentAlignment = Alignment.CenterEnd
                         ) {
-                            Text("Save Mapping", fontSize = 13.5.sp, fontWeight = FontWeight.SemiBold)
+                            Text(
+                                text = effectiveEndPage1.toString(),
+                                fontSize = 14.sp,
+                                fontWeight = FontWeight.Medium,
+                                color = endLabelColor,
+                                maxLines = 1,
+                                style = TextStyle(fontFeatureSettings = "tnum")
+                            )
                         }
                     }
                 }
@@ -3056,129 +3656,438 @@ private fun AudiobookRangeMapSheet(
 }
 
 @Composable
-private fun RangeEndpointPill(
-    label: String,
-    value: String,
-    isFocused: Boolean,
-    onClick: () -> Unit,
-    modifier: Modifier = Modifier
-) {
-    val palette = LocalBookFreePalette.current
-    Column(
-        modifier = modifier
-            .clip(RoundedCornerShape(10.dp))
-            .background(
-                if (isFocused) palette.audioAccent.copy(alpha = 0.16f) else palette.surfaceColor
-            )
-            .border(
-                width = if (isFocused) 1.5.dp else 1.dp,
-                color = if (isFocused) palette.audioAccent else palette.borderSubtle,
-                shape = RoundedCornerShape(10.dp)
-            )
-            .clickable(onClick = onClick)
-            .padding(horizontal = 10.dp, vertical = 7.dp),
-        verticalArrangement = Arrangement.spacedBy(1.dp)
-    ) {
-        Text(
-            text = label,
-            fontSize = 10.sp,
-            fontWeight = FontWeight.Bold,
-            letterSpacing = 0.6.sp,
-            color = palette.audioAccent
-        )
-        Text(
-            text = value,
-            fontSize = 12.5.sp,
-            fontWeight = FontWeight.Medium,
-            color = palette.textPrimary,
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis
-        )
-    }
-}
-
-@Composable
-private fun FloatingRangeHandlePill(
-    label: String,
+private fun ContinuousRangeBarHandle(
+    handleKey: String,
     yOffsetPx: Float,
     visible: Boolean,
     isDragging: Boolean,
+    barColor: Color,
     modifier: Modifier = Modifier,
-    onDragActiveChanged: (Boolean) -> Unit,
-    onStepDelta: (Int) -> Unit,
-    stepPxProvider: () -> Float
+    onDragStart: () -> Unit,
+    onDragDelta: (Float) -> Unit,
+    onDragFinish: () -> Unit
 ) {
-    val palette = LocalBookFreePalette.current
-    val latestOnStepDelta by rememberUpdatedState(onStepDelta)
-    val latestStepPxProvider by rememberUpdatedState(stepPxProvider)
-    val latestOnDragActiveChanged by rememberUpdatedState(onDragActiveChanged)
+    val latestOnDragStart by rememberUpdatedState(onDragStart)
+    val latestOnDragDelta by rememberUpdatedState(onDragDelta)
+    val latestOnDragFinish by rememberUpdatedState(onDragFinish)
 
-    var accumPx by remember { mutableFloatStateOf(0f) }
+    val dragScale by animateFloatAsState(
+        targetValue = if (isDragging) 1.22f else 1f,
+        animationSpec = spring(dampingRatio = 0.72f, stiffness = Spring.StiffnessMedium),
+        label = "handle_drag_scale"
+    )
 
     Box(
         modifier = modifier
-            .zIndex(if (isDragging) 3f else 2f)
+            .zIndex(if (isDragging) 4f else 2f)
             .graphicsLayer {
                 translationY = yOffsetPx
                 alpha = if (visible) 1f else 0f
-                val s = if (isDragging) 1.08f else 1f
-                scaleX = s
-                scaleY = s
+                scaleX = dragScale
+                scaleY = dragScale
             }
+            .width(76.dp)
+            .height(36.dp)
             .then(
                 if (visible) {
-                    Modifier.pointerInput(label) {
+                    Modifier.pointerInput(handleKey) {
                         detectVerticalDragGestures(
-                            onDragStart = {
-                                accumPx = 0f
-                                latestOnDragActiveChanged(true)
-                            },
-                            onDragEnd = {
-                                accumPx = 0f
-                                latestOnDragActiveChanged(false)
-                            },
-                            onDragCancel = {
-                                accumPx = 0f
-                                latestOnDragActiveChanged(false)
-                            },
+                            onDragStart = { latestOnDragStart() },
+                            onDragEnd = { latestOnDragFinish() },
+                            onDragCancel = { latestOnDragFinish() },
                             onVerticalDrag = { change, dragAmount ->
                                 change.consume()
-                                accumPx += dragAmount
-                                val step = latestStepPxProvider().coerceAtLeast(36f)
-                                while (accumPx >= step) {
-                                    accumPx -= step
-                                    latestOnStepDelta(1)
-                                }
-                                while (accumPx <= -step) {
-                                    accumPx += step
-                                    latestOnStepDelta(-1)
-                                }
+                                latestOnDragDelta(dragAmount)
                             }
                         )
                     }
                 } else {
                     Modifier
                 }
-            )
-            // Generous hit area around the visible handle pill for comfortable thumb dragging
-            .padding(horizontal = 10.dp, vertical = 2.dp)
+            ),
+        contentAlignment = Alignment.Center
     ) {
-        Row(
+        Box(
             modifier = Modifier
+                .width(36.dp)
+                .height(4.dp)
                 .clip(CircleShape)
-                .background(palette.audioAccent)
-                .border(1.dp, Color.White.copy(alpha = 0.25f), CircleShape)
-                .padding(horizontal = 11.dp, vertical = 4.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(4.dp)
+                .background(barColor)
+        )
+    }
+}
+
+/**
+ * Dual-card Page Picker Wheel + Strict End-Only Manual Input overlay matching the reference design:
+ * - Left card: 3-slot vertical snapping page wheel with subtle selection band & smooth edge fade.
+ * - Right card: "MANUAL INPUT" + "Clear", dark input display with blinking sky-blue caret,
+ *   number keyboard input with ZERO text selection handles (append / backspace strictly from end),
+ *   helper text, and dynamic "Range: min – max" indicator.
+ */
+@Composable
+private fun PageNumberWheelAndManualOverlay(
+    minPage: Int,
+    maxPage: Int,
+    selectedPage: Int,
+    accentColor: Color,
+    onPageSelected: (Int) -> Unit,
+    onDismiss: () -> Unit
+) {
+    val palette = LocalBookFreePalette.current
+    val haptic = LocalHapticFeedback.current
+    val keyboardController = LocalSoftwareKeyboardController.current
+    val focusRequester = remember { FocusRequester() }
+    val coroutineScope = rememberCoroutineScope()
+
+    val safeMin = minPage.coerceAtLeast(1)
+    val safeMax = maxPage.coerceAtLeast(safeMin)
+    val itemCount = (safeMax - safeMin + 1).coerceAtLeast(1)
+    val maxDigits = safeMax.toString().length.coerceAtLeast(1)
+
+    val wheelState = rememberLazyListState(
+        initialFirstVisibleItemIndex = (selectedPage - safeMin).coerceIn(0, itemCount - 1)
+    )
+    val snapFlingBehavior = rememberSnapFlingBehavior(lazyListState = wheelState)
+
+    var manualDigits by remember { mutableStateOf(selectedPage.coerceIn(safeMin, safeMax).toString()) }
+    var isInputFocused by remember { mutableStateOf(false) }
+    var lastEmittedWheelPage by remember { mutableIntStateOf(selectedPage.coerceIn(safeMin, safeMax)) }
+    var suppressWheelFeedback by remember { mutableStateOf(false) }
+
+    val centeredIndex by remember(itemCount) {
+        derivedStateOf {
+            val info = wheelState.layoutInfo
+            val visible = info.visibleItemsInfo
+            if (visible.isEmpty()) {
+                return@derivedStateOf wheelState.firstVisibleItemIndex.coerceIn(0, itemCount - 1)
+            }
+            val viewportCenter = (info.viewportStartOffset + info.viewportEndOffset) / 2
+            visible.minBy { abs((it.offset + it.size / 2) - viewportCenter) }
+                .index
+                .coerceIn(0, itemCount - 1)
+        }
+    }
+
+    // Wheel -> Manual Input + Page Selection sync
+    LaunchedEffect(centeredIndex, safeMin, safeMax) {
+        val wheelPage = (safeMin + centeredIndex).coerceIn(safeMin, safeMax)
+        if (suppressWheelFeedback) {
+            lastEmittedWheelPage = wheelPage
+            return@LaunchedEffect
+        }
+        if (wheelPage != lastEmittedWheelPage) {
+            lastEmittedWheelPage = wheelPage
+            manualDigits = wheelPage.toString()
+            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+            onPageSelected(wheelPage)
+        }
+    }
+
+    // Smooth blinking sky-blue caret inside the dark manual input box
+    val blinkTransition = rememberInfiniteTransition(label = "caret_blink")
+    val caretAlpha by blinkTransition.animateFloat(
+        initialValue = 1f,
+        targetValue = 0.15f,
+        animationSpec = infiniteRepeatable(
+            animation = tween(durationMillis = 530, easing = FastOutSlowInEasing),
+            repeatMode = RepeatMode.Reverse
+        ),
+        label = "caret_alpha"
+    )
+
+    val cardBg = if (palette.isDark) Color(0xFF1C1C1F) else Color(0xFFFFFFFF)
+    val cardBorder = if (palette.isDark) Color.White.copy(alpha = 0.08f) else palette.borderSubtle
+    val innerFieldBg = if (palette.isDark) Color(0xFF0E0E11) else Color(0xFFF3F4F6)
+    val wheelBandBg = if (palette.isDark) Color.White.copy(alpha = 0.08f) else Color.Black.copy(alpha = 0.06f)
+    val cardHeight = 152.dp
+    val wheelRowHeight = 44.dp
+
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            // Prevent clicks in the small gap between cards from dismissing prematurely
+            .clickable(
+                interactionSource = remember { MutableInteractionSource() },
+                indication = null
+            ) {},
+        horizontalArrangement = Arrangement.spacedBy(10.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        // =====================================================================
+        // LEFT CARD: Vertical Snapping Page Picker Wheel
+        // =====================================================================
+        Box(
+            modifier = Modifier
+                .weight(0.42f)
+                .height(cardHeight)
+                .clip(RoundedCornerShape(14.dp))
+                .background(cardBg)
+                .border(1.dp, cardBorder, RoundedCornerShape(14.dp))
+                .padding(horizontal = 8.dp, vertical = 10.dp),
+            contentAlignment = Alignment.Center
         ) {
-            Text(
-                text = "⇅ $label",
-                fontSize = 10.5.sp,
-                fontWeight = FontWeight.Bold,
-                letterSpacing = 0.5.sp,
-                color = palette.onAudioAccent
+            // Subtle center highlight band
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(wheelRowHeight)
+                    .clip(RoundedCornerShape(10.dp))
+                    .background(wheelBandBg)
             )
+
+            LazyColumn(
+                state = wheelState,
+                flingBehavior = snapFlingBehavior,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(wheelRowHeight * 3),
+                contentPadding = PaddingValues(vertical = wheelRowHeight),
+                horizontalAlignment = Alignment.CenterHorizontally
+            ) {
+                items(
+                    count = itemCount,
+                    key = { idx -> safeMin + idx },
+                    contentType = { "wheel_page" }
+                ) { idx ->
+                    val pageVal = safeMin + idx
+                    val isCenter = idx == centeredIndex
+                    val dist = abs(idx - centeredIndex).coerceAtMost(2)
+                    val targetAlpha = when (dist) {
+                        0 -> 1f
+                        1 -> 0.45f
+                        else -> 0.22f
+                    }
+                    val targetScale = if (isCenter) 1f else 0.92f
+                    val itemAlpha by animateFloatAsState(
+                        targetValue = targetAlpha,
+                        animationSpec = tween(140),
+                        label = "wheel_item_alpha"
+                    )
+                    val itemScale by animateFloatAsState(
+                        targetValue = targetScale,
+                        animationSpec = tween(140),
+                        label = "wheel_item_scale"
+                    )
+
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(wheelRowHeight)
+                            .graphicsLayer {
+                                alpha = itemAlpha
+                                scaleX = itemScale
+                                scaleY = itemScale
+                            }
+                            .clickable(
+                                interactionSource = remember { MutableInteractionSource() },
+                                indication = null
+                            ) {
+                                coroutineScope.launch {
+                                    wheelState.animateScrollToItem(idx)
+                                }
+                            },
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Text(
+                            text = pageVal.toString(),
+                            fontSize = if (isCenter) 17.sp else 15.sp,
+                            fontWeight = if (isCenter) FontWeight.SemiBold else FontWeight.Medium,
+                            color = if (isCenter) {
+                                if (palette.isDark) Color.White else palette.textPrimary
+                            } else {
+                                if (palette.isDark) Color(0xFFB4B4BC) else palette.textSecondary
+                            },
+                            style = TextStyle(fontFeatureSettings = "tnum")
+                        )
+                    }
+                }
+            }
+        }
+
+        // =====================================================================
+        // RIGHT CARD: MANUAL INPUT + Clear + Strict End-Only Number Keyboard Box
+        // =====================================================================
+        Column(
+            modifier = Modifier
+                .weight(0.58f)
+                .height(cardHeight)
+                .clip(RoundedCornerShape(14.dp))
+                .background(cardBg)
+                .border(1.dp, cardBorder, RoundedCornerShape(14.dp))
+                .padding(horizontal = 14.dp, vertical = 12.dp),
+            verticalArrangement = Arrangement.SpaceBetween
+        ) {
+            // Header: MANUAL INPUT | Clear
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    text = "MANUAL INPUT",
+                    fontSize = 10.5.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    letterSpacing = 0.6.sp,
+                    color = if (palette.isDark) Color(0xFFA1A1AA) else palette.textSecondary
+                )
+                Text(
+                    text = "Clear",
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    color = accentColor,
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(6.dp))
+                        .clickable {
+                            manualDigits = ""
+                            focusRequester.requestFocus()
+                            keyboardController?.show()
+                        }
+                        .padding(horizontal = 4.dp, vertical = 2.dp)
+                )
+            }
+
+            // Recessed Dark Display Box (tapping opens Number Keyboard; ZERO selection handles!)
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(48.dp)
+                    .clip(RoundedCornerShape(10.dp))
+                    .background(innerFieldBg)
+                    .border(
+                        width = 1.dp,
+                        color = if (isInputFocused) accentColor.copy(alpha = 0.45f) else cardBorder,
+                        shape = RoundedCornerShape(10.dp)
+                    )
+                    .clickable(
+                        interactionSource = remember { MutableInteractionSource() },
+                        indication = null
+                    ) {
+                        focusRequester.requestFocus()
+                        keyboardController?.show()
+                    }
+                    .padding(horizontal = 14.dp),
+                contentAlignment = Alignment.CenterStart
+            ) {
+                // Hidden 1dp focusable BasicTextField (number keyboard + end-only append/backspace, zero handles)
+                CompositionLocalProvider(
+                    LocalTextSelectionColors provides TextSelectionColors(
+                        handleColor = Color.Transparent,
+                        backgroundColor = Color.Transparent
+                    )
+                ) {
+                    BasicTextField(
+                        value = TextFieldValue(
+                            text = manualDigits,
+                            selection = TextRange(manualDigits.length)
+                        ),
+                        onValueChange = { incoming ->
+                            val sanitized = sanitizeEndOnlyDigitsInput(
+                                previous = manualDigits,
+                                incoming = incoming.text,
+                                maxDigits = maxDigits
+                            )
+                            manualDigits = sanitized
+                            val parsed = sanitized.toIntOrNull()
+                            if (parsed != null) {
+                                val resolved = when {
+                                    parsed > safeMax -> {
+                                        manualDigits = safeMax.toString()
+                                        safeMax
+                                    }
+                                    parsed >= safeMin -> parsed
+                                    else -> null
+                                }
+                                if (resolved != null) {
+                                    lastEmittedWheelPage = resolved
+                                    onPageSelected(resolved)
+                                    val targetIdx = (resolved - safeMin).coerceIn(0, itemCount - 1)
+                                    coroutineScope.launch {
+                                        suppressWheelFeedback = true
+                                        try {
+                                            wheelState.animateScrollToItem(targetIdx)
+                                        } finally {
+                                            suppressWheelFeedback = false
+                                        }
+                                    }
+                                }
+                            }
+                        },
+                        singleLine = true,
+                        textStyle = TextStyle(color = Color.Transparent, fontSize = 1.sp),
+                        cursorBrush = SolidColor(Color.Transparent),
+                        keyboardOptions = KeyboardOptions(
+                            keyboardType = KeyboardType.Number,
+                            imeAction = ImeAction.Done
+                        ),
+                        keyboardActions = KeyboardActions(
+                            onDone = {
+                                val committed = (manualDigits.toIntOrNull() ?: selectedPage)
+                                    .coerceIn(safeMin, safeMax)
+                                manualDigits = committed.toString()
+                                onPageSelected(committed)
+                                onDismiss()
+                            }
+                        ),
+                        modifier = Modifier
+                            .size(1.dp)
+                            .alpha(0f)
+                            .focusRequester(focusRequester)
+                            .onFocusChanged { isInputFocused = it.isFocused }
+                    )
+                }
+
+                // Crisp visible page number + blinking sky-blue caret bar
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = manualDigits.ifEmpty { safeMin.toString() },
+                        fontSize = 22.sp,
+                        fontWeight = FontWeight.Bold,
+                        color = if (manualDigits.isEmpty()) {
+                            (if (palette.isDark) Color.White else palette.textPrimary).copy(alpha = 0.28f)
+                        } else {
+                            if (palette.isDark) Color.White else palette.textPrimary
+                        },
+                        maxLines = 1,
+                        style = TextStyle(fontFeatureSettings = "tnum")
+                    )
+
+                    Box(
+                        modifier = Modifier
+                            .width(2.dp)
+                            .height(22.dp)
+                            .graphicsLayer {
+                                alpha = if (isInputFocused) caretAlpha else 0.75f
+                            }
+                            .clip(CircleShape)
+                            .background(accentColor)
+                    )
+                }
+            }
+
+            // Helper caption + Range footer
+            Column(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy(2.dp)
+            ) {
+                Text(
+                    text = "Type page or scroll wheel",
+                    fontSize = 11.sp,
+                    color = if (palette.isDark) Color(0xFFA1A1AA) else palette.textSecondary,
+                    maxLines = 1
+                )
+                Text(
+                    text = "Range: $safeMin – $safeMax",
+                    fontSize = 10.5.sp,
+                    color = if (palette.isDark) Color(0xFF71717A) else palette.textMuted,
+                    maxLines = 1,
+                    style = TextStyle(fontFeatureSettings = "tnum")
+                )
+            }
         }
     }
 }
