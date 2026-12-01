@@ -151,16 +151,13 @@ class BookFreeViewModel(
 
     fun addCustomNoteNotebook(title: String, author: String, coverImagePath: String?) {
         viewModelScope.launch {
-            val added = bookRepository.addCustomNoteNotebook(
+            bookRepository.addCustomNoteNotebook(
                 title = title,
                 author = author,
                 coverImagePath = coverImagePath
             )
             transientState.update {
-                it.copy(
-                    pendingCustomCoverPath = null,
-                    toastMessage = "Added \"${added.title}\" to Notes"
-                )
+                it.copy(pendingCustomCoverPath = null)
             }
         }
     }
@@ -276,16 +273,64 @@ class BookFreeViewModel(
                 quotedText = if (isFixedPdf && type == AnnotationType.BOOKMARK) "" else quotedText,
                 highlightColorName = highlightColorName
             )
-            if (showToast) {
-                val label = when (type) {
-                    AnnotationType.HIGHLIGHT -> "Highlight"
-                    AnnotationType.BOOKMARK -> "Bookmark"
-                    AnnotationType.NOTE -> "Note"
+        }
+    }
+
+    fun saveAudioClipWithBookmark(
+        clip: BookAnnotation,
+        createBookmark: Boolean = true,
+        bookmarkPageNumber: Int = clip.pageNumber,
+        bookmarkCharOffset: Int = clip.charOffset,
+        bookmarkText: String = "Page ${clip.pageNumber.coerceAtLeast(1)}"
+    ) {
+        viewModelScope.launch {
+            bookRepository.addAudioClip(clip)
+            if (createBookmark) {
+                val safePage = bookmarkPageNumber.coerceAtLeast(1)
+                val targetBook = uiState.value.books.firstOrNull { it.id == clip.bookId }
+                val isFixedPdf = targetBook?.layoutType == com.example.freebook.model.PublicationLayoutType.FIXED
+                val existingBookmarks = uiState.value.annotations.filter { ann ->
+                    ann.bookId == clip.bookId && ann.type == AnnotationType.BOOKMARK
                 }
-                transientState.update {
-                    it.copy(toastMessage = "$label saved")
+                val alreadyExists = if (isFixedPdf) {
+                    existingBookmarks.any { it.pageNumber == safePage }
+                } else {
+                    existingBookmarks.any { ann ->
+                        ann.pageNumber == safePage ||
+                            (ann.charOffset > 0 && kotlin.math.abs(ann.charOffset - bookmarkCharOffset) < 280)
+                    }
+                }
+                if (!alreadyExists) {
+                    bookRepository.addAnnotation(
+                        bookId = clip.bookId,
+                        type = AnnotationType.BOOKMARK,
+                        pageNumber = safePage,
+                        charOffset = if (isFixedPdf) 0 else bookmarkCharOffset.coerceAtLeast(0),
+                        endCharOffset = 0,
+                        text = if (isFixedPdf) "Page $safePage" else bookmarkText,
+                        quotedText = "",
+                        highlightColorName = HighlightColor.YELLOW.name
+                    )
                 }
             }
+        }
+    }
+
+    fun updateAudioClip(
+        annotationId: String,
+        clipTitle: String,
+        noteText: String,
+        clipStartMs: Long,
+        clipEndMs: Long
+    ) {
+        viewModelScope.launch {
+            bookRepository.updateAudioClip(
+                annotationId = annotationId,
+                clipTitle = clipTitle,
+                noteText = noteText,
+                clipStartMs = clipStartMs,
+                clipEndMs = clipEndMs
+            )
         }
     }
 
@@ -307,14 +352,6 @@ class BookFreeViewModel(
     fun deleteAnnotation(annotation: BookAnnotation) {
         viewModelScope.launch {
             bookRepository.deleteAnnotation(annotation.id)
-            val label = when (annotation.type) {
-                AnnotationType.HIGHLIGHT -> "Highlight"
-                AnnotationType.BOOKMARK -> "Bookmark"
-                AnnotationType.NOTE -> "Note"
-            }
-            transientState.update {
-                it.copy(toastMessage = "$label deleted")
-            }
         }
     }
 

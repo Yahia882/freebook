@@ -938,11 +938,12 @@ class ReadiumWebViewNavigator : DecorableNavigator {
             totalChars: Int,
             isDarkSurface: Boolean
         ): Decoration? {
-            if (annotation.type == AnnotationType.BOOKMARK) return null
+            if (annotation.type == AnnotationType.BOOKMARK || annotation.type == AnnotationType.AUDIO_CLIP) return null
             val quoteText = when (annotation.type) {
                 AnnotationType.HIGHLIGHT -> annotation.text.trim()
                 AnnotationType.NOTE -> annotation.quotedText.trim()
-                AnnotationType.BOOKMARK -> ""
+                AnnotationType.BOOKMARK,
+                AnnotationType.AUDIO_CLIP -> ""
             }
             if (quoteText.isEmpty() && annotation.endCharOffset <= annotation.charOffset) {
                 return null

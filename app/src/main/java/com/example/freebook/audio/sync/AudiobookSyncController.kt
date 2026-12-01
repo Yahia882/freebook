@@ -45,13 +45,18 @@ import kotlinx.coroutines.launch
 import java.io.File
 import java.util.Locale
 
-data class AudiobookClipSnapshot(
+data class AudiobookClipCapture(
+    val trackId: String,
+    val sourceUri: String,
     val trackTitle: String,
-    val timestampLabel: String,
-    val audioPositionMs: Long,
+    val clipStartMs: Long,
+    val clipEndMs: Long,
+    val anchorMs: Long,
+    val trackDurationMs: Long,
+    val globalOffsetMs: Long,
+    val trackClipOffsetMs: Long,
     val bookPageNumberOneBased: Int,
-    val bookCharOffset: Int,
-    val quotedText: String
+    val bookCharOffset: Int
 )
 
 sealed class SyncAnchorResult {
@@ -365,7 +370,7 @@ class AudiobookSyncController(
         resolveAndDispatchSyncNow(forcePageJump = true)
     }
 
-    fun playTrack(trackId: String, autoPlay: Boolean = true) {
+    fun playTrack(trackId: String, autoPlay: Boolean = true, positionMs: Long = 0L) {
         val idx = orderedTracks.indexOfFirst { it.id == trackId }
         if (idx < 0) return
         val p = ensurePlayerReady()
@@ -376,7 +381,10 @@ class AudiobookSyncController(
             detachTracker.reset()
             _uiState.update { it.copy(isUserDetachedFromSync = false) }
         }
-        p.seekTo(idx, 0L)
+        val track = orderedTracks[idx]
+        val dur = track.effectiveDurationMs
+        val clampedPos = if (dur > 0L) positionMs.coerceIn(0L, dur) else positionMs.coerceAtLeast(0L)
+        p.seekTo(idx, clampedPos)
         if (autoPlay) {
             onWillStartPlayback()
             p.playbackParameters = PlaybackParameters(_uiState.value.playbackSpeed)
@@ -709,24 +717,60 @@ class AudiobookSyncController(
         return true
     }
 
-    fun captureCurrentAudioClip(
+    fun captureAudibleClip(
         currentPageNumberOneBased: Int,
-        currentCharOffset: Int,
-        currentVisibleSnippet: String
-    ): AudiobookClipSnapshot? {
-        val p = player ?: return null
-        val idx = p.currentMediaItemIndex.takeIf { it in orderedTracks.indices } ?: return null
+        currentCharOffset: Int
+    ): AudiobookClipCapture? {
+        if (orderedTracks.isEmpty()) return null
+        val p = player
+        val idx = p?.currentMediaItemIndex?.takeIf { it in orderedTracks.indices }
+            ?: orderedTracks.indexOfFirst { it.id == _uiState.value.activeTrackId }.takeIf { it >= 0 }
+            ?: 0
         val track = orderedTracks[idx]
-        val posMs = p.currentPosition.coerceAtLeast(0L)
-        val hlWord = _uiState.value.activeHighlight?.wordText.orEmpty()
-        val quote = currentVisibleSnippet.trim().take(220).ifBlank { hlWord }
-        return AudiobookClipSnapshot(
+        val globalOffset = trackGlobalOffsetsMs.getOrElse(idx) { 0L }
+        val anchorMs = if (p != null && p.currentMediaItemIndex == idx) {
+            p.currentPosition.coerceAtLeast(0L)
+        } else {
+            (_uiState.value.currentPositionMs - globalOffset).coerceAtLeast(0L)
+        }
+        val playerDur = if (p != null && p.currentMediaItemIndex == idx) {
+            p.duration.takeIf { it != C.TIME_UNSET && it > 0L } ?: 0L
+        } else {
+            0L
+        }
+        val trackDurationMs = when {
+            track.effectiveDurationMs > 0L -> maxOf(track.effectiveDurationMs, anchorMs)
+            playerDur > 0L -> maxOf(playerDur, anchorMs)
+            else -> anchorMs + AudioClipCalculator.DEFAULT_CLIP_DURATION_MS / 2L
+        }
+        val (clipStartMs, clipEndMs) = AudioClipCalculator.computeInitialClipRange(
+            anchorMs = anchorMs,
+            trackDurationMs = trackDurationMs
+        )
+        val st = _uiState.value
+        val isPdfBook = activeBook?.isPdf == true
+        val resolvedPageOneBased = if (isPdfBook && st.liveAudioPageIndex >= 0) {
+            st.liveAudioPageIndex + 1
+        } else {
+            currentPageNumberOneBased.coerceAtLeast(1)
+        }
+        val resolvedCharOffset = if (!isPdfBook && st.liveAudioCharOffset >= 0) {
+            st.liveAudioCharOffset
+        } else {
+            currentCharOffset.coerceAtLeast(0)
+        }
+        return AudiobookClipCapture(
+            trackId = track.id,
+            sourceUri = track.sourceUri,
             trackTitle = track.title,
-            timestampLabel = formatMs(posMs),
-            audioPositionMs = posMs,
-            bookPageNumberOneBased = currentPageNumberOneBased.coerceAtLeast(1),
-            bookCharOffset = currentCharOffset.coerceAtLeast(0),
-            quotedText = quote
+            clipStartMs = clipStartMs,
+            clipEndMs = clipEndMs,
+            anchorMs = anchorMs,
+            trackDurationMs = trackDurationMs,
+            globalOffsetMs = globalOffset,
+            trackClipOffsetMs = track.clipStartMs.coerceAtLeast(0L),
+            bookPageNumberOneBased = resolvedPageOneBased,
+            bookCharOffset = resolvedCharOffset
         )
     }
 

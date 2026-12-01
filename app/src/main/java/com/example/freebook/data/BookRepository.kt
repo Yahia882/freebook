@@ -54,6 +54,14 @@ interface BookRepository {
         highlightColorName: String = HighlightColor.YELLOW.name
     ): BookAnnotation
     suspend fun updateAnnotationHighlightColor(annotationId: String, highlightColor: HighlightColor)
+    suspend fun addAudioClip(annotation: BookAnnotation): BookAnnotation
+    suspend fun updateAudioClip(
+        annotationId: String,
+        clipTitle: String,
+        noteText: String,
+        clipStartMs: Long,
+        clipEndMs: Long
+    )
     suspend fun deleteBook(book: Book)
     suspend fun deleteAnnotation(annotationId: String)
 }
@@ -303,6 +311,27 @@ class OfflineFirstBookRepository(
         annotationDao.updateAnnotationHighlightColor(
             annotationId = annotationId,
             highlightColorName = highlightColor.name
+        )
+    }
+
+    override suspend fun addAudioClip(annotation: BookAnnotation): BookAnnotation {
+        annotationDao.insertAnnotation(AnnotationEntity.fromDomainModel(annotation))
+        return annotation
+    }
+
+    override suspend fun updateAudioClip(
+        annotationId: String,
+        clipTitle: String,
+        noteText: String,
+        clipStartMs: Long,
+        clipEndMs: Long
+    ) {
+        annotationDao.updateAudioClip(
+            annotationId = annotationId,
+            clipTitle = clipTitle,
+            noteText = noteText,
+            clipStartMs = clipStartMs.coerceAtLeast(0L),
+            clipEndMs = clipEndMs.coerceAtLeast(clipStartMs.coerceAtLeast(0L))
         )
     }
 

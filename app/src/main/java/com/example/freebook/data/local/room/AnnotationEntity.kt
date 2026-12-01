@@ -37,7 +37,17 @@ data class AnnotationEntity(
     @ColumnInfo(defaultValue = "''") val quotedText: String = "",
     @ColumnInfo(defaultValue = "'YELLOW'") val highlightColorName: String = HighlightColor.YELLOW.name,
     val timestampLabel: String,
-    val createdAt: Long
+    val createdAt: Long,
+    @ColumnInfo(defaultValue = "''") val audioTrackId: String = "",
+    @ColumnInfo(defaultValue = "''") val audioSourceUri: String = "",
+    @ColumnInfo(defaultValue = "''") val audioTrackTitle: String = "",
+    @ColumnInfo(defaultValue = "''") val audioClipTitle: String = "",
+    @ColumnInfo(defaultValue = "0") val audioClipStartMs: Long = 0L,
+    @ColumnInfo(defaultValue = "0") val audioClipEndMs: Long = 0L,
+    @ColumnInfo(defaultValue = "0") val audioAnchorMs: Long = 0L,
+    @ColumnInfo(defaultValue = "0") val audioTrackDurationMs: Long = 0L,
+    @ColumnInfo(defaultValue = "0") val audioGlobalOffsetMs: Long = 0L,
+    @ColumnInfo(defaultValue = "0") val audioTrackClipOffsetMs: Long = 0L
 ) {
     fun toDomainModel(): BookAnnotation = BookAnnotation(
         id = id,
@@ -50,7 +60,17 @@ data class AnnotationEntity(
         quotedText = quotedText,
         highlightColorName = highlightColorName.ifBlank { HighlightColor.YELLOW.name },
         timestampLabel = timestampLabel,
-        createdAt = createdAt
+        createdAt = createdAt,
+        audioTrackId = audioTrackId,
+        audioSourceUri = audioSourceUri,
+        audioTrackTitle = audioTrackTitle,
+        audioClipTitle = audioClipTitle,
+        audioClipStartMs = audioClipStartMs,
+        audioClipEndMs = audioClipEndMs,
+        audioAnchorMs = audioAnchorMs,
+        audioTrackDurationMs = audioTrackDurationMs,
+        audioGlobalOffsetMs = audioGlobalOffsetMs,
+        audioTrackClipOffsetMs = audioTrackClipOffsetMs
     )
 
     companion object {
@@ -65,7 +85,17 @@ data class AnnotationEntity(
             quotedText = model.quotedText,
             highlightColorName = model.highlightColorName,
             timestampLabel = model.timestampLabel,
-            createdAt = model.createdAt
+            createdAt = model.createdAt,
+            audioTrackId = model.audioTrackId,
+            audioSourceUri = model.audioSourceUri,
+            audioTrackTitle = model.audioTrackTitle,
+            audioClipTitle = model.audioClipTitle,
+            audioClipStartMs = model.audioClipStartMs,
+            audioClipEndMs = model.audioClipEndMs,
+            audioAnchorMs = model.audioAnchorMs,
+            audioTrackDurationMs = model.audioTrackDurationMs,
+            audioGlobalOffsetMs = model.audioGlobalOffsetMs,
+            audioTrackClipOffsetMs = model.audioTrackClipOffsetMs
         )
     }
 }

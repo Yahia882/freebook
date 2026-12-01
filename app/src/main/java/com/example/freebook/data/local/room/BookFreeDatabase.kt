@@ -18,7 +18,7 @@ import androidx.sqlite.db.SupportSQLiteDatabase
         PdfPageMetricEntity::class,
         AudiobookPlaybackStateEntity::class
     ],
-    version = 6,
+    version = 7,
     exportSchema = false
 )
 abstract class BookFreeDatabase : RoomDatabase() {
@@ -179,6 +179,21 @@ abstract class BookFreeDatabase : RoomDatabase() {
             }
         }
 
+        private val MIGRATION_6_7 = object : Migration(6, 7) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE annotations ADD COLUMN audioTrackId TEXT NOT NULL DEFAULT ''")
+                db.execSQL("ALTER TABLE annotations ADD COLUMN audioSourceUri TEXT NOT NULL DEFAULT ''")
+                db.execSQL("ALTER TABLE annotations ADD COLUMN audioTrackTitle TEXT NOT NULL DEFAULT ''")
+                db.execSQL("ALTER TABLE annotations ADD COLUMN audioClipTitle TEXT NOT NULL DEFAULT ''")
+                db.execSQL("ALTER TABLE annotations ADD COLUMN audioClipStartMs INTEGER NOT NULL DEFAULT 0")
+                db.execSQL("ALTER TABLE annotations ADD COLUMN audioClipEndMs INTEGER NOT NULL DEFAULT 0")
+                db.execSQL("ALTER TABLE annotations ADD COLUMN audioAnchorMs INTEGER NOT NULL DEFAULT 0")
+                db.execSQL("ALTER TABLE annotations ADD COLUMN audioTrackDurationMs INTEGER NOT NULL DEFAULT 0")
+                db.execSQL("ALTER TABLE annotations ADD COLUMN audioGlobalOffsetMs INTEGER NOT NULL DEFAULT 0")
+                db.execSQL("ALTER TABLE annotations ADD COLUMN audioTrackClipOffsetMs INTEGER NOT NULL DEFAULT 0")
+            }
+        }
+
         @Volatile
         private var INSTANCE: BookFreeDatabase? = null
 
@@ -189,7 +204,14 @@ abstract class BookFreeDatabase : RoomDatabase() {
                     BookFreeDatabase::class.java,
                     DB_NAME
                 )
-                    .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5, MIGRATION_5_6)
+                    .addMigrations(
+                        MIGRATION_1_2,
+                        MIGRATION_2_3,
+                        MIGRATION_3_4,
+                        MIGRATION_4_5,
+                        MIGRATION_5_6,
+                        MIGRATION_6_7
+                    )
                     .build()
                     .also { INSTANCE = it }
             }

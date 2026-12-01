@@ -1,6 +1,7 @@
 package com.example.freebook
 
 import com.example.freebook.audio.playback.AudiobookRepository
+import com.example.freebook.audio.sync.AudioClipCalculator
 import com.example.freebook.audio.sync.AudiobookSyncController
 import com.example.freebook.audio.sync.BookWordTokenizer
 import com.example.freebook.audio.sync.ChapterWeightDistribution
@@ -613,5 +614,75 @@ class AudioSyncUnitTest {
             ),
             0.001f
         )
+    }
+
+    @Test
+    fun audioClipCalculator_centers30sClipAndClampsAtTrackBoundaries() {
+        // Mid-track: 30s window centered on anchorMs (anchor - 15s .. anchor + 15s)
+        assertEquals(
+            45_000L to 75_000L,
+            AudioClipCalculator.computeInitialClipRange(anchorMs = 60_000L, trackDurationMs = 300_000L)
+        )
+
+        // Near start (5s into track): shifts right so full 30s (0s .. 30s) is captured
+        assertEquals(
+            0L to 30_000L,
+            AudioClipCalculator.computeInitialClipRange(anchorMs = 5_000L, trackDurationMs = 300_000L)
+        )
+
+        // Near end (295s of 300s): shifts left so full 30s (270s .. 300s) is captured
+        assertEquals(
+            270_000L to 300_000L,
+            AudioClipCalculator.computeInitialClipRange(anchorMs = 295_000L, trackDurationMs = 300_000L)
+        )
+
+        // Short track (< 30s): clamps cleanly to entire track duration
+        assertEquals(
+            0L to 18_000L,
+            AudioClipCalculator.computeInitialClipRange(anchorMs = 9_000L, trackDurationMs = 18_000L)
+        )
+    }
+
+    @Test
+    fun audioClipCalculator_enforces5To44SecondTrimRange() {
+        val trackDur = 120_000L
+
+        // Left handle dragged past right-5s -> clamped to at least 5s duration (75_000 - 5_000 = 70_000)
+        assertEquals(
+            70_000L,
+            AudioClipCalculator.clampTrimStart(proposedStartMs = 74_000L, currentEndMs = 75_000L, trackDurationMs = trackDur)
+        )
+        // Left handle dragged beyond 44s max -> clamped to 75_000 - 44_000 = 31_000
+        assertEquals(
+            31_000L,
+            AudioClipCalculator.clampTrimStart(proposedStartMs = 10_000L, currentEndMs = 75_000L, trackDurationMs = trackDur)
+        )
+
+        // Right handle dragged below 5s min -> clamped to 45_000 + 5_000 = 50_000
+        assertEquals(
+            50_000L,
+            AudioClipCalculator.clampTrimEnd(proposedEndMs = 46_000L, currentStartMs = 45_000L, trackDurationMs = trackDur)
+        )
+        // Right handle dragged past 44s max -> clamped to 45_000 + 44_000 = 89_000
+        assertEquals(
+            89_000L,
+            AudioClipCalculator.clampTrimEnd(proposedEndMs = 110_000L, currentStartMs = 45_000L, trackDurationMs = trackDur)
+        )
+    }
+
+    @Test
+    fun audioClipCalculator_computesEditorWindowAndFormatsTimestamps() {
+        assertEquals("00:05:30", AudioClipCalculator.formatClipTimestamp(330_000L))
+        assertEquals("05:38:01", AudioClipCalculator.formatClipTimestamp((5 * 3600 + 38 * 60 + 1) * 1000L))
+        assertEquals("0:30 clip", AudioClipCalculator.formatClipDurationBadge(30_000L))
+        assertEquals("0:44 clip", AudioClipCalculator.formatClipDurationBadge(44_000L))
+
+        val (winStart, winEnd) = AudioClipCalculator.computeEditorWindow(
+            startMs = 45_000L,
+            endMs = 75_000L,
+            trackDurationMs = 300_000L
+        )
+        assertTrue(winStart <= 45_000L && winEnd >= 75_000L)
+        assertEquals(30_000L to 90_000L, winStart to winEnd)
     }
 }

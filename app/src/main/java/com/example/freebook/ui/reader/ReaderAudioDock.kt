@@ -82,7 +82,8 @@ import androidx.compose.ui.unit.lerp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.freebook.BookFreeApplication
-import com.example.freebook.audio.sync.AudiobookClipSnapshot
+import com.example.freebook.audio.sync.AudioClipCalculator
+import com.example.freebook.audio.sync.AudiobookClipCapture
 import com.example.freebook.audio.sync.AudiobookSyncController
 import com.example.freebook.audio.sync.EpubSyncableBook
 import com.example.freebook.audio.sync.PdfSyncableBook
@@ -97,6 +98,7 @@ import com.example.freebook.model.ActiveWordHighlight
 import com.example.freebook.model.AlignmentProvider
 import com.example.freebook.model.AudiobookUiState
 import com.example.freebook.model.Book
+import com.example.freebook.model.BookAnnotation
 import com.example.freebook.model.PublicationLayoutType
 import com.example.freebook.model.ReaderNavigationMode
 import com.example.freebook.model.TtsEngineIds
@@ -112,6 +114,7 @@ import com.example.freebook.ui.components.SkipSecondsIcon
 import com.example.freebook.ui.components.SleepTimerIcon
 import com.example.freebook.ui.components.SwapHorizArrowsIcon
 import com.example.freebook.ui.theme.LocalBookFreePalette
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
 enum class ReaderAudioDockMode {
@@ -414,10 +417,8 @@ fun ReaderAudioTtsDock(
     currentPdfPageIndex: Int,
     currentCharOffset: Int,
     derivedCurrentPosition: Int,
-    currentVisibleText: String,
-    onClipCaptured: (AudiobookClipSnapshot) -> Unit
+    onClipCaptured: (AudiobookClipCapture) -> Unit
 ) {
-    val context = LocalContext.current
     val palette = LocalBookFreePalette.current
     val ttsState = audioState.ttsState
     val audiobookState = audioState.audiobookState
@@ -433,15 +434,18 @@ fun ReaderAudioTtsDock(
     }
 
     fun triggerClipCapture() {
-        val clip = audioState.audiobookController.captureCurrentAudioClip(
+        if (!audiobookState.hasAudio) {
+            audioState.setShowAudiobookManagerSheet(true)
+            return
+        }
+        val clip = audioState.audiobookController.captureAudibleClip(
             currentPageNumberOneBased = derivedCurrentPosition,
-            currentCharOffset = currentCharOffset,
-            currentVisibleSnippet = currentVisibleText
+            currentCharOffset = currentCharOffset
         )
         if (clip != null) {
             onClipCaptured(clip)
         } else {
-            Toast.makeText(context, "Import & play an audiobook to save a clip", Toast.LENGTH_SHORT).show()
+            audioState.setShowAudiobookManagerSheet(true)
         }
     }
 
@@ -1330,6 +1334,9 @@ fun ReaderAudioOverlaysAndSheets(
     bottomDockHeightDp: Dp = 0.dp,
     viewportHeightDp: Dp = 0.dp,
     enablePageAnimations: Boolean = true,
+    savedClipBanner: BookAnnotation? = null,
+    onEditSavedClipBanner: (BookAnnotation) -> Unit = {},
+    onDismissSavedClipBanner: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
@@ -1460,6 +1467,41 @@ fun ReaderAudioOverlaysAndSheets(
     )
     val bottomScrollPad = lerp(44.dp, liveVisibleBottomPadDp, hudShowFraction)
 
+    var lastVisibleClipBanner by remember { mutableStateOf<BookAnnotation?>(null) }
+    if (savedClipBanner != null) {
+        lastVisibleClipBanner = savedClipBanner
+    }
+    LaunchedEffect(savedClipBanner?.id, savedClipBanner?.createdAt) {
+        if (savedClipBanner != null) {
+            delay(4_500L)
+            onDismissSavedClipBanner()
+        }
+    }
+
+    val bannerBaseTargetFloat = if (activeReturnEdge == ReturnToAudioEdge.BOTTOM) {
+        val desired = bottomScrollPad.value + 64f
+        if (viewportHeightDp.value > 0f) {
+            desired.coerceAtMost((viewportHeightDp.value - 56f - 52f).coerceAtLeast(24f))
+        } else {
+            desired
+        }
+    } else if (isReaderHudVisible) {
+        bottomScrollPad.value
+    } else {
+        28f
+    }
+    val bannerBaseTargetDp = bannerBaseTargetFloat.dp
+    val smoothedClipBannerBottomPad by animateDpAsState(
+        targetValue = bannerBaseTargetDp,
+        animationSpec = if (enablePageAnimations) {
+            spring(dampingRatio = 1.0f, stiffness = 750f)
+        } else {
+            snap()
+        },
+        label = "clip_saved_banner_bottom_pad"
+    )
+    val clipBannerBottomPad = maxOf(smoothedClipBannerBottomPad, bannerBaseTargetDp)
+
     Box(modifier = modifier.fillMaxSize()) {
         // Paginated LEFT edge (< Audio)
         AnimatedVisibility(
@@ -1529,6 +1571,30 @@ fun ReaderAudioOverlaysAndSheets(
                 isDarkSurface = isDarkReaderSurface,
                 onClick = onReturnToAudioClick
             )
+        }
+
+        // Audible-style Clip Saved Notification Pill (Edit button on the far left; dock-aware)
+        AnimatedVisibility(
+            visible = savedClipBanner != null,
+            enter = if (enablePageAnimations) fadeIn(tween(180)) + slideInVertically(tween(220)) { it } else EnterTransition.None,
+            exit = if (enablePageAnimations) fadeOut(tween(150)) + slideOutVertically(tween(180)) { it } else ExitTransition.None,
+            modifier = Modifier
+                .align(Alignment.BottomCenter)
+                .navigationBarsPadding()
+                .padding(horizontal = 20.dp)
+                .padding(bottom = clipBannerBottomPad)
+        ) {
+            lastVisibleClipBanner?.let { bannerClip ->
+                ClipSavedNotificationPill(
+                    clip = bannerClip,
+                    isDarkSurface = isDarkReaderSurface,
+                    onEdit = {
+                        onDismissSavedClipBanner()
+                        onEditSavedClipBanner(bannerClip)
+                    },
+                    onDismiss = onDismissSavedClipBanner
+                )
+            }
         }
     }
 
@@ -1857,6 +1923,77 @@ private fun StitchReturnToAudioPill(
                         size = 15.dp
                     )
                 }
+            }
+        }
+    }
+}
+
+@Composable
+private fun ClipSavedNotificationPill(
+    clip: BookAnnotation,
+    isDarkSurface: Boolean,
+    onEdit: () -> Unit,
+    onDismiss: () -> Unit
+) {
+    val pillBg = if (isDarkSurface) {
+        Color(0xFF1E1E22).copy(alpha = 0.96f)
+    } else {
+        Color(0xFF141416).copy(alpha = 0.94f)
+    }
+    val pillBorder = if (isDarkSurface) {
+        Color.White.copy(alpha = 0.16f)
+    } else {
+        Color.Black.copy(alpha = 0.14f)
+    }
+
+    Surface(
+        shape = CircleShape,
+        color = pillBg,
+        shadowElevation = 10.dp,
+        modifier = Modifier
+            .border(1.dp, pillBorder, CircleShape)
+            .clip(CircleShape)
+            .clickable(onClick = onDismiss)
+    ) {
+        Row(
+            modifier = Modifier.padding(start = 6.dp, end = 16.dp, top = 6.dp, bottom = 6.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            // Prominent "Edit" action button anchored on the far left
+            Box(
+                modifier = Modifier
+                    .clip(CircleShape)
+                    .background(Color.White)
+                    .clickable(onClick = onEdit)
+                    .padding(horizontal = 14.dp, vertical = 6.dp),
+                contentAlignment = Alignment.Center
+            ) {
+                Text(
+                    text = "Edit",
+                    fontSize = 12.5.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    color = Color(0xFF111113),
+                    maxLines = 1
+                )
+            }
+
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                AudioWaveformIcon(
+                    color = Color.White,
+                    size = 15.dp
+                )
+                Text(
+                    text = "Clip saved · ${AudioClipCalculator.formatClipDurationBadge(clip.audioClipDurationMs)}",
+                    fontSize = 13.sp,
+                    fontWeight = FontWeight.Medium,
+                    color = Color.White,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
             }
         }
     }

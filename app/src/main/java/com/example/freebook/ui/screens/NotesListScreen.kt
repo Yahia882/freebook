@@ -133,7 +133,10 @@ fun NotesListScreen(
                 val titleMatch = book.title.contains(q, ignoreCase = true) ||
                     book.author.contains(q, ignoreCase = true)
                 val noteMatch = annotationsByBook[book.id].orEmpty().any { ann ->
-                    ann.text.contains(q, ignoreCase = true)
+                    ann.text.contains(q, ignoreCase = true) ||
+                        ann.audioClipTitle.contains(q, ignoreCase = true) ||
+                        ann.audioTrackTitle.contains(q, ignoreCase = true) ||
+                        ann.quotedText.contains(q, ignoreCase = true)
                 }
                 titleMatch || noteMatch
             }

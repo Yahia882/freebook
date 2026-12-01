@@ -30,6 +30,17 @@ interface AnnotationDao {
     @Query("UPDATE annotations SET highlightColorName = :highlightColorName WHERE id = :annotationId")
     suspend fun updateAnnotationHighlightColor(annotationId: String, highlightColorName: String)
 
+    @Query(
+        "UPDATE annotations SET audioClipTitle = :clipTitle, text = :noteText, audioClipStartMs = :clipStartMs, audioClipEndMs = :clipEndMs WHERE id = :annotationId"
+    )
+    suspend fun updateAudioClip(
+        annotationId: String,
+        clipTitle: String,
+        noteText: String,
+        clipStartMs: Long,
+        clipEndMs: Long
+    )
+
     @Query("DELETE FROM annotations WHERE id = :annotationId")
     suspend fun deleteAnnotationById(annotationId: String)
 }

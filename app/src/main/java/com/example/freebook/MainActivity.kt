@@ -623,6 +623,15 @@ fun BookFreeApp(
                                         text = text
                                     )
                                 },
+                                onUpdateAudioClip = { annotationId, clipTitle, noteText, clipStartMs, clipEndMs ->
+                                    viewModel.updateAudioClip(
+                                        annotationId = annotationId,
+                                        clipTitle = clipTitle,
+                                        noteText = noteText,
+                                        clipStartMs = clipStartMs,
+                                        clipEndMs = clipEndMs
+                                    )
+                                },
                                 onDeleteAnnotation = { annotation ->
                                     viewModel.deleteAnnotation(annotation)
                                 },
@@ -684,7 +693,25 @@ fun BookFreeApp(
                                         text = text,
                                         quotedText = quotedText,
                                         highlightColorName = highlightColorName,
-                                        showToast = true
+                                        showToast = false
+                                    )
+                                },
+                                onSaveAudioClip = { clip, createBookmark, bmPage, bmChar, bmText ->
+                                    viewModel.saveAudioClipWithBookmark(
+                                        clip = clip,
+                                        createBookmark = createBookmark,
+                                        bookmarkPageNumber = bmPage,
+                                        bookmarkCharOffset = bmChar,
+                                        bookmarkText = bmText
+                                    )
+                                },
+                                onUpdateAudioClip = { annotationId, clipTitle, noteText, clipStartMs, clipEndMs ->
+                                    viewModel.updateAudioClip(
+                                        annotationId = annotationId,
+                                        clipTitle = clipTitle,
+                                        noteText = noteText,
+                                        clipStartMs = clipStartMs,
+                                        clipEndMs = clipEndMs
                                     )
                                 },
                                 onUpdateAnnotationColor = { annotation, color ->

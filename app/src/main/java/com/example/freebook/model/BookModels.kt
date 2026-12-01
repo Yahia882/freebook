@@ -11,7 +11,8 @@ import kotlin.math.abs
 enum class AnnotationType {
     HIGHLIGHT,
     NOTE,
-    BOOKMARK
+    BOOKMARK,
+    AUDIO_CLIP
 }
 
 enum class LibraryFilter(val label: String) {
@@ -220,10 +221,23 @@ data class BookAnnotation(
     val quotedText: String = "",
     val highlightColorName: String = HighlightColor.YELLOW.name,
     val timestampLabel: String = "Added today",
-    val createdAt: Long = System.currentTimeMillis()
+    val createdAt: Long = System.currentTimeMillis(),
+    val audioTrackId: String = "",
+    val audioSourceUri: String = "",
+    val audioTrackTitle: String = "",
+    val audioClipTitle: String = "",
+    val audioClipStartMs: Long = 0L,
+    val audioClipEndMs: Long = 0L,
+    val audioAnchorMs: Long = 0L,
+    val audioTrackDurationMs: Long = 0L,
+    val audioGlobalOffsetMs: Long = 0L,
+    val audioTrackClipOffsetMs: Long = 0L
 ) {
     val highlightColor: HighlightColor
         get() = HighlightColor.fromName(highlightColorName)
+
+    val audioClipDurationMs: Long
+        get() = (audioClipEndMs - audioClipStartMs).coerceAtLeast(0L)
 }
 
 /**

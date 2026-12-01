@@ -126,6 +126,7 @@ import androidx.compose.ui.window.PopupProperties
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
+import com.example.freebook.audio.sync.AudioClipCalculator
 import com.example.freebook.data.EpubArchiveResourceServer
 import com.example.freebook.data.EpubParser
 import com.example.freebook.data.EpubRichDocumentBuilder
@@ -142,11 +143,13 @@ import com.example.freebook.model.ReaderNavigationMode
 import com.example.freebook.model.ReaderPreferences
 import com.example.freebook.model.ReaderTextAlign
 import com.example.freebook.model.ReaderTheme
+import com.example.freebook.ui.components.AudioWaveformIcon
 import com.example.freebook.ui.components.BookmarkRibbonIcon
 import com.example.freebook.ui.components.CloseCrossIcon
 import com.example.freebook.ui.components.MoreHorizDotsIcon
 import com.example.freebook.ui.components.NotePencilIcon
 import com.example.freebook.ui.components.SearchVectorIcon
+import com.example.freebook.ui.reader.AudioClipEditorScreen
 import com.example.freebook.ui.reader.CustomPdfReader
 import com.example.freebook.ui.reader.PdfTocEntry
 import com.example.freebook.ui.reader.ReaderAudioDockMode
@@ -229,6 +232,20 @@ fun BookReaderScreen(
         highlightColorName: String
     ) -> Unit,
     onUpdateAnnotationColor: (BookAnnotation, HighlightColor) -> Unit = { _, _ -> },
+    onSaveAudioClip: (
+        clip: BookAnnotation,
+        createBookmark: Boolean,
+        bookmarkPage: Int,
+        bookmarkCharOffset: Int,
+        bookmarkText: String
+    ) -> Unit = { _, _, _, _, _ -> },
+    onUpdateAudioClip: (
+        annotationId: String,
+        clipTitle: String,
+        noteText: String,
+        clipStartMs: Long,
+        clipEndMs: Long
+    ) -> Unit = { _, _, _, _, _ -> },
     onDeleteAnnotation: (BookAnnotation) -> Unit,
     onCloseReader: () -> Unit,
     modifier: Modifier = Modifier
@@ -420,6 +437,8 @@ fun BookReaderScreen(
     var showSearchInBookDialog by rememberSaveable { mutableStateOf(false) }
     var showBookmarksAndHighlightsDialog by rememberSaveable { mutableStateOf(false) }
     var annotationPendingDelete by remember { mutableStateOf<BookAnnotation?>(null) }
+    var savedClipNotification by remember { mutableStateOf<BookAnnotation?>(null) }
+    var clipBeingEdited by remember { mutableStateOf<BookAnnotation?>(null) }
     var tappedHighlightId by remember { mutableStateOf<String?>(null) }
     var tappedHighlightRect by remember { mutableStateOf<RectF?>(null) }
 
@@ -2001,13 +2020,34 @@ fun BookReaderScreen(
                             currentPdfPageIndex = currentPdfPageIndex,
                             currentCharOffset = currentCharOffset,
                             derivedCurrentPosition = derivedCurrentPosition,
-                            currentVisibleText = currentVisibleText,
-                            onClipCaptured = { clip ->
-                                coveredPassageForNote = "[Audio ${clip.timestampLabel} · ${clip.trackTitle}] ${clip.quotedText}".trim()
-                                coveredStartOffsetForNote = clip.bookCharOffset
-                                coveredEndOffsetForNote = clip.bookCharOffset
-                                noteInputText = ""
-                                showAddNoteDialog = true
+                            onClipCaptured = { capture ->
+                                val createdClip = BookAnnotation(
+                                    bookId = book.id,
+                                    type = AnnotationType.AUDIO_CLIP,
+                                    pageNumber = capture.bookPageNumberOneBased,
+                                    charOffset = capture.bookCharOffset,
+                                    endCharOffset = 0,
+                                    text = "",
+                                    quotedText = "",
+                                    audioTrackId = capture.trackId,
+                                    audioSourceUri = capture.sourceUri,
+                                    audioTrackTitle = capture.trackTitle,
+                                    audioClipTitle = "",
+                                    audioClipStartMs = capture.clipStartMs,
+                                    audioClipEndMs = capture.clipEndMs,
+                                    audioAnchorMs = capture.anchorMs,
+                                    audioTrackDurationMs = capture.trackDurationMs,
+                                    audioGlobalOffsetMs = capture.globalOffsetMs,
+                                    audioTrackClipOffsetMs = capture.trackClipOffsetMs
+                                )
+                                onSaveAudioClip(
+                                    createdClip,
+                                    true,
+                                    capture.bookPageNumberOneBased,
+                                    capture.bookCharOffset,
+                                    "Page ${capture.bookPageNumberOneBased}"
+                                )
+                                savedClipNotification = createdClip
                             }
                         )
                     }
@@ -2729,6 +2769,13 @@ fun BookReaderScreen(
                                         .combinedClickable(
                                             onClick = {
                                                 jumpToLocator(item.charOffset, item.pageNumber)
+                                                if (item.type == AnnotationType.AUDIO_CLIP && item.audioTrackId.isNotBlank()) {
+                                                    audioState.audiobookController.playTrack(
+                                                        trackId = item.audioTrackId,
+                                                        autoPlay = true,
+                                                        positionMs = item.audioClipStartMs
+                                                    )
+                                                }
                                                 showBookmarksAndHighlightsDialog = false
                                                 isBottomBarExpanded = false
                                                 isActiveReaderHudVisible = false
@@ -2771,9 +2818,19 @@ fun BookReaderScreen(
                                                             size = 14.dp
                                                         )
                                                     }
+                                                    AnnotationType.AUDIO_CLIP -> {
+                                                        AudioWaveformIcon(
+                                                            color = palette.textPrimary,
+                                                            size = 14.dp
+                                                        )
+                                                    }
                                                 }
                                                 Text(
-                                                    text = item.type.name,
+                                                    text = if (item.type == AnnotationType.AUDIO_CLIP) {
+                                                        "AUDIO CLIP · ${AudioClipCalculator.formatClipDurationBadge(item.audioClipDurationMs)}"
+                                                    } else {
+                                                        item.type.name
+                                                    },
                                                     fontSize = 11.sp,
                                                     fontWeight = FontWeight.SemiBold,
                                                     letterSpacing = 0.8.sp,
@@ -2781,13 +2838,38 @@ fun BookReaderScreen(
                                                 )
                                             }
 
-                                            Text(
-                                                text = "PAGE ${item.pageNumber}",
-                                                fontSize = 11.sp,
-                                                fontWeight = FontWeight.Bold,
-                                                letterSpacing = 0.6.sp,
-                                                color = palette.textPrimary
-                                            )
+                                            Row(
+                                                verticalAlignment = Alignment.CenterVertically,
+                                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                            ) {
+                                                if (item.type == AnnotationType.AUDIO_CLIP) {
+                                                    Box(
+                                                        modifier = Modifier
+                                                            .clip(CircleShape)
+                                                            .background(palette.appBackground)
+                                                            .border(1.dp, palette.borderSubtle, CircleShape)
+                                                            .clickable {
+                                                                showBookmarksAndHighlightsDialog = false
+                                                                clipBeingEdited = item
+                                                            }
+                                                            .padding(horizontal = 9.dp, vertical = 3.dp)
+                                                    ) {
+                                                        Text(
+                                                            text = "Edit",
+                                                            fontSize = 11.sp,
+                                                            fontWeight = FontWeight.SemiBold,
+                                                            color = palette.textPrimary
+                                                        )
+                                                    }
+                                                }
+                                                Text(
+                                                    text = "PAGE ${item.pageNumber}",
+                                                    fontSize = 11.sp,
+                                                    fontWeight = FontWeight.Bold,
+                                                    letterSpacing = 0.6.sp,
+                                                    color = palette.textPrimary
+                                                )
+                                            }
                                         }
 
                                         if (item.type == AnnotationType.NOTE && item.quotedText.isNotBlank()) {
@@ -2809,22 +2891,50 @@ fun BookReaderScreen(
                                             }
                                         }
 
-                                        val displayAnnotationText = if (
-                                            book.layoutType == PublicationLayoutType.FIXED &&
-                                            item.type == AnnotationType.BOOKMARK
-                                        ) {
-                                            "Page ${item.pageNumber}"
+                                        if (item.type == AnnotationType.AUDIO_CLIP) {
+                                            val clipHeading = item.audioClipTitle.ifBlank {
+                                                item.audioTrackTitle.ifBlank { "Audio Clip" }
+                                            }
+                                            val rangeLabel = "${
+                                                AudioClipCalculator.formatClipTimestamp(item.audioGlobalOffsetMs + item.audioClipStartMs)
+                                            } – ${
+                                                AudioClipCalculator.formatClipTimestamp(item.audioGlobalOffsetMs + item.audioClipEndMs)
+                                            }"
+                                            Text(
+                                                text = "$clipHeading · $rangeLabel",
+                                                fontSize = 13.sp,
+                                                fontWeight = FontWeight.Medium,
+                                                color = palette.textPrimary,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis
+                                            )
+                                            if (item.text.isNotBlank()) {
+                                                Text(
+                                                    text = item.text,
+                                                    fontSize = 12.5.sp,
+                                                    color = palette.textSecondary,
+                                                    maxLines = 2,
+                                                    overflow = TextOverflow.Ellipsis
+                                                )
+                                            }
                                         } else {
-                                            item.text
-                                        }
+                                            val displayAnnotationText = if (
+                                                book.layoutType == PublicationLayoutType.FIXED &&
+                                                item.type == AnnotationType.BOOKMARK
+                                            ) {
+                                                "Page ${item.pageNumber}"
+                                            } else {
+                                                item.text
+                                            }
 
-                                        Text(
-                                            text = displayAnnotationText,
-                                            fontSize = 13.sp,
-                                            color = palette.textSecondary,
-                                            maxLines = 3,
-                                            overflow = TextOverflow.Ellipsis
-                                        )
+                                            Text(
+                                                text = displayAnnotationText,
+                                                fontSize = 13.sp,
+                                                color = palette.textSecondary,
+                                                maxLines = 3,
+                                                overflow = TextOverflow.Ellipsis
+                                            )
+                                        }
                                     }
                                 }
                             }
@@ -3092,8 +3202,41 @@ fun BookReaderScreen(
             bottomDockHeightDp = with(density) { measuredBottomDockHeightPx.toDp() },
             viewportHeightDp = with(density) { measuredViewportHeightPx.toDp() },
             enablePageAnimations = preferences.enablePageAnimations,
+            savedClipBanner = savedClipNotification,
+            onEditSavedClipBanner = { clipToEdit ->
+                savedClipNotification = null
+                clipBeingEdited = clipToEdit
+            },
+            onDismissSavedClipBanner = { savedClipNotification = null },
             modifier = Modifier.fillMaxSize()
         )
+
+        clipBeingEdited?.let { editingClip ->
+            AudioClipEditorScreen(
+                clip = editingClip,
+                bookTitle = book.title,
+                isDarkTheme = palette.isDark,
+                onPauseMainAudio = {
+                    audioState.audiobookController.pause()
+                    audioState.ttsController.pause()
+                },
+                onSave = { clipTitle, noteText, clipStartMs, clipEndMs ->
+                    onUpdateAudioClip(
+                        editingClip.id,
+                        clipTitle,
+                        noteText,
+                        clipStartMs,
+                        clipEndMs
+                    )
+                    clipBeingEdited = null
+                },
+                onDelete = {
+                    onDeleteAnnotation(editingClip)
+                    clipBeingEdited = null
+                },
+                onDismiss = { clipBeingEdited = null }
+            )
+        }
 
         // =========================================================================
         // DIALOG: Long-press Delete Note/Highlight/Bookmark Confirmation
@@ -3103,6 +3246,7 @@ fun BookReaderScreen(
                 AnnotationType.HIGHLIGHT -> "Highlight"
                 AnnotationType.BOOKMARK -> "Bookmark"
                 AnnotationType.NOTE -> "Note"
+                AnnotationType.AUDIO_CLIP -> "Audio Clip"
             }
             AlertDialog(
                 onDismissRequest = { annotationPendingDelete = null },
@@ -3117,13 +3261,16 @@ fun BookReaderScreen(
                     )
                 },
                 text = {
-                    val previewText = if (
+                    val previewText = when {
+                        targetAnn.type == AnnotationType.AUDIO_CLIP ->
+                            targetAnn.audioClipTitle.ifBlank {
+                                targetAnn.audioTrackTitle.ifBlank {
+                                    AudioClipCalculator.formatClipDurationBadge(targetAnn.audioClipDurationMs)
+                                }
+                            }
                         book.layoutType == PublicationLayoutType.FIXED &&
-                        targetAnn.type == AnnotationType.BOOKMARK
-                    ) {
-                        "Page ${targetAnn.pageNumber}"
-                    } else {
-                        targetAnn.text
+                            targetAnn.type == AnnotationType.BOOKMARK -> "Page ${targetAnn.pageNumber}"
+                        else -> targetAnn.text
                     }
                     Text(
                         text = "Delete this $label from Page ${targetAnn.pageNumber}?\n\n\"$previewText\"",
