@@ -14,7 +14,9 @@ import androidx.compose.animation.core.FastOutLinearInEasing
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.FiniteAnimationSpec
 import androidx.compose.animation.core.animateDpAsState
+import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.snap
+import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
@@ -73,8 +75,10 @@ import androidx.compose.ui.text.PlatformTextStyle
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.lerp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.freebook.BookFreeApplication
@@ -249,7 +253,7 @@ fun rememberReaderAudioState(
         ReaderTtsController(
             appContext = context.applicationContext,
             engines = appContainer.createTtsEngines(),
-            onWillStartPlayback = { audiobookRef[0]?.pause() }
+            onWillStartPlayback = { audiobookRef[0]?.stopAndClearHighlight() }
         )
     }
     val audiobookController = remember(appContainer, ttsController) {
@@ -258,8 +262,8 @@ fun rememberReaderAudioState(
             repository = appContainer.audiobookRepository,
             packManager = appContainer.localMmsFaPackManager,
             onWillStartPlayback = {
-                if (ttsController.uiState.value.isPlaying) {
-                    ttsController.pause()
+                if (!ttsController.uiState.value.isOff) {
+                    ttsController.quitToOff()
                 }
             }
         ).also { audiobookRef[0] = it }
@@ -275,9 +279,18 @@ fun rememberReaderAudioState(
     val ttsState by ttsController.uiState.collectAsStateWithLifecycle()
     val audiobookState by audiobookController.uiState.collectAsStateWithLifecycle()
 
-    val activeWordHighlight = remember(ttsState.activeHighlight, audiobookState.activeHighlight) {
-        ttsState.activeHighlight?.takeIf { it.isActive }
-            ?: audiobookState.activeHighlight?.takeIf { it.isActive }
+    val activeWordHighlight = remember(
+        ttsState.activeHighlight,
+        ttsState.isPlaying,
+        audiobookState.activeHighlight,
+        audiobookState.isPlaying
+    ) {
+        resolveActiveWordHighlight(
+            ttsHighlight = ttsState.activeHighlight,
+            isTtsPlaying = ttsState.isPlaying,
+            audiobookHighlight = audiobookState.activeHighlight,
+            isAudiobookPlaying = audiobookState.isPlaying
+        )
     }
 
     var latestPdfSyncTarget by remember(book.id) { mutableStateOf<SyncTarget?>(null) }
@@ -1257,6 +1270,50 @@ internal fun resolveReturnToAudioEdge(
     }
 }
 
+internal fun resolveActiveWordHighlight(
+    ttsHighlight: ActiveWordHighlight?,
+    isTtsPlaying: Boolean,
+    audiobookHighlight: ActiveWordHighlight?,
+    isAudiobookPlaying: Boolean
+): ActiveWordHighlight? {
+    val tts = ttsHighlight?.takeIf { it.isActive }
+    val audio = audiobookHighlight?.takeIf { it.isActive }
+    return when {
+        isAudiobookPlaying && audio != null -> audio
+        isTtsPlaying && tts != null -> tts
+        else -> tts ?: audio
+    }
+}
+
+internal fun computeReaderViewportCenterRatio(
+    viewportHeightPx: Int,
+    bottomDockHeightPx: Int,
+    isHudVisible: Boolean
+): Float {
+    if (!isHudVisible || viewportHeightPx <= 0 || bottomDockHeightPx <= 0) return 0.50f
+    val unobstructedHeight = (viewportHeightPx - bottomDockHeightPx).coerceAtLeast(0)
+    val ratio = (unobstructedHeight * 0.5f) / viewportHeightPx.toFloat()
+    return ratio.coerceIn(0.34f, 0.50f)
+}
+
+internal fun computeBottomReturnPillPaddingDp(
+    isHudVisible: Boolean,
+    bottomDockHeightDp: Float,
+    viewportHeightDp: Float,
+    topClearanceDp: Float = 56f,
+    pillEstimatedHeightDp: Float = 56f,
+    gapAboveDockDp: Float = 12f,
+    hiddenPaddingDp: Float = 44f,
+    fallbackDockHeightDp: Float = 108f
+): Float {
+    if (!isHudVisible) return hiddenPaddingDp
+    val effectiveDockDp = if (bottomDockHeightDp > 0f) bottomDockHeightDp else fallbackDockHeightDp
+    val desired = effectiveDockDp + gapAboveDockDp
+    if (viewportHeightDp <= 0f) return desired
+    val maxAllowed = (viewportHeightDp - topClearanceDp - pillEstimatedHeightDp).coerceAtLeast(hiddenPaddingDp)
+    return desired.coerceAtMost(maxAllowed)
+}
+
 @Composable
 fun ReaderAudioOverlaysAndSheets(
     book: Book,
@@ -1270,6 +1327,9 @@ fun ReaderAudioOverlaysAndSheets(
     isRtlBook: Boolean,
     isDarkReaderSurface: Boolean,
     isReaderHudVisible: Boolean,
+    bottomDockHeightDp: Dp = 0.dp,
+    viewportHeightDp: Dp = 0.dp,
+    enablePageAnimations: Boolean = true,
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
@@ -1357,26 +1417,48 @@ fun ReaderAudioOverlaysAndSheets(
         null
     }
 
-    val pillLabel = if (isTtsDetached) "TTS" else "Audio"
+    var displayedPillLabel by remember { mutableStateOf("Audio") }
+    if (isTtsDetached) {
+        displayedPillLabel = "TTS"
+    } else if (isAudiobookDetached) {
+        displayedPillLabel = "Audio"
+    }
     val onReturnToAudioClick: () -> Unit = {
-        audioState.onClearManualNavGuard()
         if (isTtsDetached) {
+            audioState.onClearManualNavGuard()
             audioState.ttsController.reattachFollowSync()
-        } else {
+        } else if (isAudiobookDetached) {
+            audioState.onClearManualNavGuard()
             audioState.audiobookController.reattachSyncToAudio()
         }
     }
 
     val topScrollPad by animateDpAsState(
         targetValue = if (isReaderHudVisible) 76.dp else 44.dp,
-        animationSpec = tween(durationMillis = 200),
+        animationSpec = if (enablePageAnimations) tween(durationMillis = 200) else snap(),
         label = "stitch_pill_top_pad"
     )
-    val bottomScrollPad by animateDpAsState(
-        targetValue = if (isReaderHudVisible) 136.dp else 44.dp,
-        animationSpec = tween(durationMillis = 200),
-        label = "stitch_pill_bottom_pad"
+    val visibleBottomTargetDp = computeBottomReturnPillPaddingDp(
+        isHudVisible = true,
+        bottomDockHeightDp = bottomDockHeightDp.value,
+        viewportHeightDp = viewportHeightDp.value
+    ).dp
+    val smoothedVisibleBottomTargetDp by animateDpAsState(
+        targetValue = visibleBottomTargetDp,
+        animationSpec = if (enablePageAnimations) {
+            spring(dampingRatio = 1.0f, stiffness = 750f)
+        } else {
+            snap()
+        },
+        label = "stitch_pill_dock_height"
     )
+    val liveVisibleBottomPadDp = maxOf(smoothedVisibleBottomTargetDp, visibleBottomTargetDp)
+    val hudShowFraction by animateFloatAsState(
+        targetValue = if (isReaderHudVisible) 1f else 0f,
+        animationSpec = if (enablePageAnimations) tween(durationMillis = 200) else snap(),
+        label = "stitch_pill_hud_fraction"
+    )
+    val bottomScrollPad = lerp(44.dp, liveVisibleBottomPadDp, hudShowFraction)
 
     Box(modifier = modifier.fillMaxSize()) {
         // Paginated LEFT edge (< Audio)
@@ -1390,7 +1472,7 @@ fun ReaderAudioOverlaysAndSheets(
         ) {
             StitchReturnToAudioPill(
                 edge = ReturnToAudioEdge.LEFT,
-                label = pillLabel,
+                label = displayedPillLabel,
                 isDarkSurface = isDarkReaderSurface,
                 onClick = onReturnToAudioClick
             )
@@ -1407,7 +1489,7 @@ fun ReaderAudioOverlaysAndSheets(
         ) {
             StitchReturnToAudioPill(
                 edge = ReturnToAudioEdge.RIGHT,
-                label = pillLabel,
+                label = displayedPillLabel,
                 isDarkSurface = isDarkReaderSurface,
                 onClick = onReturnToAudioClick
             )
@@ -1425,7 +1507,7 @@ fun ReaderAudioOverlaysAndSheets(
         ) {
             StitchReturnToAudioPill(
                 edge = ReturnToAudioEdge.TOP,
-                label = pillLabel,
+                label = displayedPillLabel,
                 isDarkSurface = isDarkReaderSurface,
                 onClick = onReturnToAudioClick
             )
@@ -1443,7 +1525,7 @@ fun ReaderAudioOverlaysAndSheets(
         ) {
             StitchReturnToAudioPill(
                 edge = ReturnToAudioEdge.BOTTOM,
-                label = pillLabel,
+                label = displayedPillLabel,
                 isDarkSurface = isDarkReaderSurface,
                 onClick = onReturnToAudioClick
             )

@@ -80,6 +80,8 @@ class ReaderTtsController(
     private var engineEventJob: Job? = null
     private var fallbackCadenceJob: Job? = null
     private var sleepTimerJob: Job? = null
+    private var modelInitJob: Job? = null
+    private var startPlaybackJob: Job? = null
 
     private var currentUnitIndex: Int = 0
     private var unitChunks: List<TtsSpeechChunk> = emptyList()
@@ -150,7 +152,9 @@ class ReaderTtsController(
         val wasPlaying = _uiState.value.isPlaying
         val wasOff = _uiState.value.isOff
 
-        scope.launch {
+        modelInitJob?.cancel()
+        startPlaybackJob?.cancel()
+        modelInitJob = scope.launch {
             if (activeEngine != null && activeEngine !== targetEngine) {
                 activeEngine?.stop()
                 engineEventJob?.cancel()
@@ -424,7 +428,8 @@ class ReaderTtsController(
             return
         }
 
-        scope.launch {
+        startPlaybackJob?.cancel()
+        startPlaybackJob = scope.launch {
             onWillStartPlayback()
             requestAudioFocus()
             fallbackCadenceJob?.cancel()
@@ -472,6 +477,7 @@ class ReaderTtsController(
      * on the exact word that was being spoken** so Start continues from that word.
      */
     fun pause() {
+        startPlaybackJob?.cancel()
         fallbackCadenceJob?.cancel()
         activeUtteranceId = null
         activeEngine?.stop()
@@ -501,6 +507,8 @@ class ReaderTtsController(
      * Clears ALL word highlighting immediately.
      */
     fun quitToOff() {
+        modelInitJob?.cancel()
+        startPlaybackJob?.cancel()
         fallbackCadenceJob?.cancel()
         sleepTimerJob?.cancel()
         engineEventJob?.cancel()

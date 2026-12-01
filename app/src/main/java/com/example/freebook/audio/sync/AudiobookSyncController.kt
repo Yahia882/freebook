@@ -126,6 +126,7 @@ class AudiobookSyncController(
         override fun onIsPlayingChanged(isPlaying: Boolean) {
             _uiState.update { it.copy(isPlaying = isPlaying) }
             if (isPlaying) {
+                onWillStartPlayback()
                 startSyncTicker()
             } else {
                 saveResumeStateAsync()
@@ -315,7 +316,13 @@ class AudiobookSyncController(
 
     fun stopAndClearHighlight() {
         pause()
-        _uiState.update { it.copy(activeHighlight = null) }
+        detachTracker.reset()
+        _uiState.update {
+            it.copy(
+                activeHighlight = null,
+                isUserDetachedFromSync = false
+            )
+        }
     }
 
     fun skipByMs(deltaMs: Long) {

@@ -103,6 +103,7 @@ import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.TransformOrigin
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.PlatformTextStyle
@@ -157,10 +158,12 @@ import com.example.freebook.ui.reader.ReadiumTocEntry
 import com.example.freebook.ui.reader.ReadiumWebViewNavigator
 import com.example.freebook.ui.reader.TableOfContentsBottomSheet
 import com.example.freebook.ui.reader.TocSheetItem
+import com.example.freebook.ui.reader.computeReaderViewportCenterRatio
 import com.example.freebook.ui.reader.rememberReaderAudioState
 import com.example.freebook.ui.reader.sanitizeTocDisplayTitle
 import com.example.freebook.ui.theme.LocalBookFreePalette
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.readium.r2.navigator.DecorableNavigator
@@ -243,12 +246,24 @@ fun BookReaderScreen(
     var isActiveReaderHudVisible by rememberSaveable { mutableStateOf(false) }
     var isBottomBarExpanded by rememberSaveable { mutableStateOf(false) }
     var isAudioDockExpanded by rememberSaveable { mutableStateOf(false) }
+    var measuredViewportHeightPx by remember { mutableIntStateOf(0) }
+    var measuredBottomDockHeightPx by remember { mutableIntStateOf(0) }
+    var settledBottomDockHeightPx by remember { mutableIntStateOf(0) }
     var showOverflowMenu by rememberSaveable { mutableStateOf(false) }
     var audioDockMode by rememberSaveable { mutableStateOf(ReaderAudioDockMode.TTS) }
     val dockPagerState = rememberPagerState(initialPage = 0, pageCount = { 2 })
     var showThemesBottomSheet by rememberSaveable { mutableStateOf(false) }
     var showTocBottomSheet by rememberSaveable { mutableStateOf(false) }
     var activeHighlightColor by rememberSaveable { mutableStateOf(HighlightColor.YELLOW) }
+
+    LaunchedEffect(isActiveReaderHudVisible, measuredBottomDockHeightPx) {
+        if (!isActiveReaderHudVisible) {
+            settledBottomDockHeightPx = 0
+        } else {
+            delay(120L)
+            settledBottomDockHeightPx = measuredBottomDockHeightPx
+        }
+    }
 
     LaunchedEffect(isActiveReaderHudVisible, isBottomBarExpanded) {
         if (!isActiveReaderHudVisible) {
@@ -503,11 +518,11 @@ fun BookReaderScreen(
     val latestOnAddAnnotation by rememberUpdatedState(onAddAnnotation)
     val latestCanonicalText by rememberUpdatedState(canonicalBookText)
 
-    val viewportCenterRatio = if (isActiveReaderHudVisible && (isBottomBarExpanded || isAudioDockExpanded)) {
-        0.43f
-    } else {
-        0.50f
-    }
+    val viewportCenterRatio = computeReaderViewportCenterRatio(
+        viewportHeightPx = measuredViewportHeightPx,
+        bottomDockHeightPx = settledBottomDockHeightPx,
+        isHudVisible = isActiveReaderHudVisible
+    )
 
     val audioState = rememberReaderAudioState(
         book = book,
@@ -810,7 +825,8 @@ fun BookReaderScreen(
     Box(
         modifier = modifier
             .fillMaxSize()
-            .background(readerBgColor),
+            .background(readerBgColor)
+            .onSizeChanged { measuredViewportHeightPx = it.height },
         contentAlignment = Alignment.Center
     ) {
         // =========================================================================
@@ -1380,6 +1396,7 @@ fun BookReaderScreen(
                 modifier = Modifier
                     .widthIn(max = 560.dp)
                     .fillMaxWidth()
+                    .onSizeChanged { measuredBottomDockHeightPx = it.height }
                     .padding(bottom = 14.dp)
             ) {
                 val barCornerShape = RoundedCornerShape(24.dp)
@@ -3055,6 +3072,7 @@ fun BookReaderScreen(
         // =========================================================================
         // FLOATING DIRECTIONAL STITCH "AUDIO" PILL + TTS & AUDIOBOOK BOTTOM SHEETS
         // =========================================================================
+        val density = LocalDensity.current
         ReaderAudioOverlaysAndSheets(
             book = book,
             audioState = audioState,
@@ -3071,6 +3089,9 @@ fun BookReaderScreen(
             },
             isDarkReaderSurface = isDarkReaderSurface,
             isReaderHudVisible = isActiveReaderHudVisible,
+            bottomDockHeightDp = with(density) { measuredBottomDockHeightPx.toDp() },
+            viewportHeightDp = with(density) { measuredViewportHeightPx.toDp() },
+            enablePageAnimations = preferences.enablePageAnimations,
             modifier = Modifier.fillMaxSize()
         )
 

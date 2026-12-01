@@ -6,10 +6,15 @@ import com.example.freebook.audio.sync.BookWordTokenizer
 import com.example.freebook.audio.sync.ChapterWeightDistribution
 import com.example.freebook.audio.sync.EpubSyncableBook
 import com.example.freebook.audio.sync.ManualDetachTracker
+import com.example.freebook.model.ActiveHighlightSource
+import com.example.freebook.model.ActiveWordHighlight
 import com.example.freebook.model.Book
 import com.example.freebook.model.PackedWordTimings
 import com.example.freebook.model.SyncAnchor
 import com.example.freebook.ui.reader.ReturnToAudioEdge
+import com.example.freebook.ui.reader.computeBottomReturnPillPaddingDp
+import com.example.freebook.ui.reader.computeReaderViewportCenterRatio
+import com.example.freebook.ui.reader.resolveActiveWordHighlight
 import com.example.freebook.ui.reader.resolveReturnToAudioEdge
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
@@ -444,6 +449,169 @@ class AudioSyncUnitTest {
                 readerPageIndex = 0, readerStartChar = 2000, readerEndChar = 2800,
                 audioPageIndex = 0, audioCharOffset = 2000
             )
+        )
+    }
+
+    @Test
+    fun resolveActiveWordHighlight_prefersPlayingEngineOverPausedHighlight() {
+        val pausedTts = ActiveWordHighlight(
+            source = ActiveHighlightSource.TTS,
+            pageIndex = 1,
+            startCharOffset = 10,
+            endCharOffset = 15,
+            wordText = "tts",
+            isPaused = true,
+            shouldAutoFollow = false,
+            sequenceId = 1L
+        )
+        val playingAudio = ActiveWordHighlight(
+            source = ActiveHighlightSource.AUDIOBOOK,
+            pageIndex = 4,
+            startCharOffset = 120,
+            endCharOffset = 126,
+            wordText = "audio",
+            isPaused = false,
+            shouldAutoFollow = true,
+            sequenceId = 2L
+        )
+
+        // Playing audiobook must win over a stale paused TTS highlight
+        assertEquals(
+            playingAudio,
+            resolveActiveWordHighlight(
+                ttsHighlight = pausedTts,
+                isTtsPlaying = false,
+                audiobookHighlight = playingAudio,
+                isAudiobookPlaying = true
+            )
+        )
+
+        val playingTts = pausedTts.copy(isPaused = false, shouldAutoFollow = true)
+        val pausedAudio = playingAudio.copy(isPaused = true, shouldAutoFollow = false)
+
+        // Playing TTS must win over a paused audiobook highlight
+        assertEquals(
+            playingTts,
+            resolveActiveWordHighlight(
+                ttsHighlight = playingTts,
+                isTtsPlaying = true,
+                audiobookHighlight = pausedAudio,
+                isAudiobookPlaying = false
+            )
+        )
+
+        // When neither is playing, falls back cleanly
+        assertEquals(
+            pausedTts,
+            resolveActiveWordHighlight(
+                ttsHighlight = pausedTts,
+                isTtsPlaying = false,
+                audiobookHighlight = pausedAudio,
+                isAudiobookPlaying = false
+            )
+        )
+        assertEquals(
+            pausedAudio,
+            resolveActiveWordHighlight(
+                ttsHighlight = null,
+                isTtsPlaying = false,
+                audiobookHighlight = pausedAudio,
+                isAudiobookPlaying = false
+            )
+        )
+    }
+
+    @Test
+    fun computeBottomReturnPillPaddingDp_tracksDockHeightAndClampsOnShortScreens() {
+        // HUD hidden -> fixed distraction-free clearance
+        assertEquals(
+            44f,
+            computeBottomReturnPillPaddingDp(
+                isHudVisible = false,
+                bottomDockHeightDp = 270f,
+                viewportHeightDp = 800f
+            ),
+            0.01f
+        )
+
+        // Collapsed dock (~106dp) -> 106 + 12 = 118dp
+        assertEquals(
+            118f,
+            computeBottomReturnPillPaddingDp(
+                isHudVisible = true,
+                bottomDockHeightDp = 106f,
+                viewportHeightDp = 800f
+            ),
+            0.01f
+        )
+
+        // Expanded Audio dock (~270dp) -> 270 + 12 = 282dp
+        assertEquals(
+            282f,
+            computeBottomReturnPillPaddingDp(
+                isHudVisible = true,
+                bottomDockHeightDp = 270f,
+                viewportHeightDp = 800f
+            ),
+            0.01f
+        )
+
+        // Short landscape viewport (360dp) clamps below top clearance: 360 - 56 - 56 = 248dp
+        assertEquals(
+            248f,
+            computeBottomReturnPillPaddingDp(
+                isHudVisible = true,
+                bottomDockHeightDp = 270f,
+                viewportHeightDp = 360f
+            ),
+            0.01f
+        )
+    }
+
+    @Test
+    fun computeReaderViewportCenterRatio_centersUnobstructedAreaAndClamps() {
+        // HUD hidden -> dead center
+        assertEquals(
+            0.50f,
+            computeReaderViewportCenterRatio(
+                viewportHeightPx = 800,
+                bottomDockHeightPx = 270,
+                isHudVisible = false
+            ),
+            0.001f
+        )
+
+        // Collapsed dock: ((800 - 106) * 0.5) / 800 = 0.43375
+        assertEquals(
+            0.43375f,
+            computeReaderViewportCenterRatio(
+                viewportHeightPx = 800,
+                bottomDockHeightPx = 106,
+                isHudVisible = true
+            ),
+            0.001f
+        )
+
+        // Expanded audio dock on 800px height: (530 * 0.5)/800 = 0.33125 -> clamped to 0.34f
+        assertEquals(
+            0.34f,
+            computeReaderViewportCenterRatio(
+                viewportHeightPx = 800,
+                bottomDockHeightPx = 270,
+                isHudVisible = true
+            ),
+            0.001f
+        )
+
+        // Tablet 1200px height with 270px expanded dock: (930 * 0.5)/1200 = 0.3875f
+        assertEquals(
+            0.3875f,
+            computeReaderViewportCenterRatio(
+                viewportHeightPx = 1200,
+                bottomDockHeightPx = 270,
+                isHudVisible = true
+            ),
+            0.001f
         )
     }
 }
